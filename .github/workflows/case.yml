@@ -417,7 +417,11 @@ jobs:
           [ -n "${PR:-}" ] || { echo "no open CASE pull request for #${NUM}; the screenshots stay on the run page"; exit 0; }
           W="$RUNNER_TEMP/case-shots"; rm -rf "$W"; mkdir -p "$W"
           AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          G() { git -C "$W" -c "http.https://github.com/.extraheader=$AUTH" -c user.name=CASE -c user.email=case@users.noreply.github.com "$@"; }
+          # The commit identity must be one no person can hold. This step used the
+          # noreply address of a bare name, which belongs to a real GitHub user of that
+          # name, and GitHub showed that person as the author of these commits
+          # (10 Dec 2026). Square brackets are not legal in a username.
+          G() { git -C "$W" -c "http.https://github.com/.extraheader=$AUTH" -c user.name="breeze-case[bot]" -c user.email="breeze-case[bot]@users.noreply.github.com" "$@"; }
           G init -q
           G remote add origin "https://github.com/${REPO}.git"
           if G fetch -q --depth=1 origin case-attachments 2>/dev/null; then
