@@ -280,7 +280,7 @@ jobs:
         id: tier
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLASSIFIER_MODEL: ${{ vars.CASE_MODEL || 'claude-sonnet-5-5' }}
+          CLASSIFIER_MODEL: ${{ vars.CASE_MODEL || 'claude-sonnet-5-6' }}
           C3_HITS: ${{ steps.screen.outputs.c3_hits }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
