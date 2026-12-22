@@ -238,7 +238,7 @@ jobs:
           # be able to hand the agent a connection. The action's own --mcp-config
           # (its GitHub tools) is unaffected.
           claude_args: |
-            --model ${{ vars.CASE_MODEL || 'claude-sonnet-5-5' }}
+            --model ${{ vars.CASE_MODEL || 'claude-sonnet-5-6' }}
             --max-turns 80
             --strict-mcp-config
             --settings ${{ runner.temp }}/case/settings.json
