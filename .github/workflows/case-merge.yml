@@ -48,6 +48,84 @@ env:
   AUTO_MERGE_TIERS: "c1,c2,c3"
 
 jobs:
+  # WHO PUSHED THIS BRANCH? (23 Nov 2026, Claude Security finding ShdivB.)
+  # The header says this workflow only acts on PRs whose commits were pushed by
+  # the App. Until today that rule was one removable label: a person pushed,
+  # human-push added `case-human-edited`, and classify trusted the label being
+  # absent. Take the label off, reopen the PR, and classify tiered and merged
+  # the person's commit under CASE's name. A person's push to an un-tiered PR
+  # also started classify and human-push side by side, and classify could merge
+  # before the label landed.
+  # This job answers the question from records the PR's editors cannot rewrite:
+  #   1. the event itself (a push by anyone but the App),
+  #   2. the PR's label HISTORY (was `case-human-edited` ever applied, whether
+  #      or not it is still there),
+  #   3. GitHub's push record for the head branch (who pushed, which a forged
+  #      commit author cannot fake).
+  # classify and confirmed-merge wait for it and stand down when it says no.
+  # It holds nothing: the job's own read-only token, no OIDC, no minter.
+  # Additive by design: a record that cannot be read is a ::warning:: and the
+  # lanes behave as they did before; only positive evidence of a person's push
+  # stops them.
+  provenance:
+    if: >-
+      github.event.pull_request.user.login == 'breeze-case[bot]' ||
+      github.event.pull_request.user.login == 'breeze-case-core[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      ok: ${{ steps.who.outputs.ok }}
+    steps:
+      - name: Every push to this branch was CASE's
+        id: who
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
+          ACTION: ${{ github.event.action }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          set -uo pipefail
+          ok=true
+          why="no record of anyone but CASE pushing to this branch"
+          is_case() { [ "$1" = "breeze-case[bot]" ] || [ "$1" = "breeze-case-core[bot]" ]; }
+          # 1. This event: a push by a person.
+          if [ "${ACTION:-}" = "synchronize" ] && ! is_case "${SENDER:-}"; then
+            ok=false; why="this push was made by ${SENDER:-someone unknown}, not by CASE"
+          fi
+          # 2. Label history: `case-human-edited` was applied at some point.
+          #    Removing a label does not remove the record that it was added.
+          if [ "$ok" = "true" ]; then
+            if EV=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/events?per_page=100" \
+                      --jq '[.[] | select(.event == "labeled" and .label.name == "case-human-edited")] | length' 2>/dev/null); then
+              n=$(printf '%s\n' "$EV" | awk '{s += $1} END {print s + 0}')
+              if [ "${n:-0}" -gt 0 ]; then
+                ok=false; why="this PR was marked case-human-edited earlier (a person pushed to it); removing the label does not undo that"
+              fi
+            else
+              echo "::warning::could not read the label history of #${PR_NUM}; relying on the current labels, as before"
+            fi
+          fi
+          # 3. Push record of the head branch.
+          if [ "$ok" = "true" ]; then
+            if ACT=$(gh api --paginate -X GET "repos/${GITHUB_REPOSITORY}/activity" \
+                       -f ref="refs/heads/${HEAD_REF}" -f per_page=100 \
+                       --jq '.[] | (.actor.login // "unknown")' 2>/dev/null); then
+              others=$(printf '%s\n' "$ACT" | sed '/^$/d' | grep -vxF -e 'breeze-case[bot]' -e 'breeze-case-core[bot]' | sort -u | tr '\n' ' ' || true)
+              if [ -n "${others// /}" ]; then
+                ok=false; why="GitHub's push record for ${HEAD_REF} shows a push by ${others% }"
+              fi
+            else
+              echo "::warning::could not read the push record of ${HEAD_REF}; relying on the label record, as before"
+            fi
+          fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "::notice::CASE branch provenance: ok=${ok} (${why})"
+
   classify:
     # A PR opening fires several pull_request events within a second. The
     # per-PR concurrency group keeps one and cancels the rest, so whichever
@@ -59,7 +137,12 @@ jobs:
     # yet. It only ever adds classification, never removes it, it cannot
     # re-tier a human-edited PR, and once a tier lands the clause stops
     # matching, so it terminates.
+    # `provenance` (above) is what makes "cannot re-tier a human-edited PR"
+    # true whatever the labels say; `!= 'false'` so a provenance job that could
+    # not run leaves this job exactly as it was before 23 Nov 2026.
+    needs: provenance
     if: >-
+      !cancelled() && needs.provenance.outputs.ok != 'false' &&
       (github.event.pull_request.user.login == 'breeze-case[bot]' ||
        github.event.pull_request.user.login == 'breeze-case-core[bot]') &&
       !contains(github.event.pull_request.labels.*.name, 'case-human-edited') &&
@@ -150,6 +233,7 @@ jobs:
           persist-credentials: false
 
       - name: Compute diff
+        id: diff
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
@@ -168,6 +252,7 @@ jobs:
           fi
           echo "changed files:"; cat /tmp/files.txt
           echo "diff bytes: $(cat /tmp/diff.bytes); base empty: $(cat /tmp/base_empty)"
+          echo "base_empty=$(cat /tmp/base_empty)" >> "$GITHUB_OUTPUT"
 
       - name: Deterministic C3 screen (paths decide, no model)
         id: screen
@@ -195,6 +280,7 @@ jobs:
         id: tier
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLASSIFIER_MODEL: ${{ vars.CASE_MODEL || 'claude-sonnet-5-5' }}
           C3_HITS: ${{ steps.screen.outputs.c3_hits }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -274,21 +360,28 @@ jobs:
           DIFF=$(head -c 50000 /tmp/diff.patch)
           FILES=$(cat /tmp/files.txt)
           PAYLOAD=$(jq -n --arg sys "$SYS" --arg title "${PR_TITLE:-}" --arg body "${PR_BODY:-}" \
-            --arg issue "$ISSUE_BODY" --arg files "$FILES" --arg diff "$DIFF" --arg bytes "$DIFF_BYTES" \
-            '{model:"claude-sonnet-5", max_tokens:400, thinking:{type:"disabled"}, system:$sys,
+            --arg issue "$ISSUE_BODY" --arg files "$FILES" --arg diff "$DIFF" --arg bytes "$DIFF_BYTES" --arg model "$CLASSIFIER_MODEL" \
+            '{model:$model, max_tokens:4000, system:$sys,
+              output_config:{effort:"low", format:{type:"json_schema", schema:{type:"object", additionalProperties:false,
+                required:["tier","rationale"], properties:{tier:{type:"string",enum:["c1","c2","c3"]}, rationale:{type:"string"}}}}},
               messages:[{role:"user",
                 content:("PR TITLE:\n"+$title+"\n\nPR BODY:\n"+$body+"\n\nORIGINATING ISSUE BODY:\n"+$issue+"\n\nCHANGED FILES (complete list):\n"+$files+"\n\nDIFF ("+$bytes+" bytes; anything past 50000 is cut):\n"+$diff)}]}')
-          RESP=$(curl -fsS https://api.anthropic.com/v1/messages \
+          # Models from Sonnet 5.5 on refuse thinking:disabled and may put a thinking
+          # block first, so: low effort, a schema, and the TEXT block by type. No
+          # -f: an API error must be readable below, not swallowed (22 Dec 2026).
+          RESP=$(curl -sS --max-time 120 --retry 2 https://api.anthropic.com/v1/messages \
             -H "x-api-key: ${ANTHROPIC_API_KEY}" \
             -H "anthropic-version: 2023-06-01" \
             -H "content-type: application/json" \
             --data "$PAYLOAD" || true)
-          VERDICT=$(printf '%s' "$RESP" | jq -r '.content[0].text // ""' | grep -oE '\{.*\}' | head -1 || true)
+          VERDICT=$(printf '%s' "$RESP" | jq -r '[.content[]? | select(.type=="text") | .text] | join("")' 2>/dev/null || true)
           TIER=$(printf '%s' "$VERDICT" | jq -r '.tier // empty' 2>/dev/null || true)
           RAT=$(printf '%s' "$VERDICT" | jq -r '.rationale // empty' 2>/dev/null || true)
           case "$TIER" in
             c1|c2|c3) : ;;
-            *) TIER="c3"; RAT="classifier unavailable or unparseable; defaulting to C3 (an engineer with write access reviews) — 8 Sep 2026: an unparseable grade must never let a requester self-ship a change the model could not read";;
+            *) WHY=$(printf '%s' "$RESP" | jq -r '(.error.message // .stop_reason // "no answer")' 2>/dev/null | tr '\n' ' ' | head -c 200 || true)
+               echo "::warning::merge classifier gave no grade (${CLASSIFIER_MODEL}): ${WHY:-unreadable reply}"
+               TIER="c3"; RAT="classifier unavailable or unparseable; defaulting to C3 (an engineer with write access reviews) — 8 Sep 2026: an unparseable grade must never let a requester self-ship a change the model could not read";;
           esac
           # A change the classifier could not read in full never merges on its
           # own (14 Sep 2026): over the 50 KB budget, C1 becomes C2.
@@ -326,6 +419,8 @@ jobs:
           GH_TOKEN: ${{ steps.repo-token.outputs.token }}
           ISSUE_NUM: ${{ steps.tier.outputs.issue_num }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_EMPTY: ${{ steps.diff.outputs.base_empty }}
         run: |
           set -euo pipefail
           NUM="${ISSUE_NUM:-}"
@@ -349,8 +444,23 @@ jobs:
           fi
           # Fallback (5 Sep 2026): a create-lane scaffold PR has no originating
           # issue; the create workflow writes the same marker into the PR body.
+          # 23 Nov 2026 (Claude Security finding 1qtkCw): routing is what makes a
+          # PR "requested", and a requested PR merges at every tier. The PR body
+          # is written by the agent from the requester's own words, so a marker
+          # there proves nothing by itself: anyone whose issue the agent worked
+          # on could ask for one. It is honoured only on a create-lane scaffold,
+          # proven by things the PR's author does not choose alone: the scaffold
+          # marker, the head branch case/scaffold, AND a base branch that is
+          # still an empty CASE-created repo. Every other PR takes its routing
+          # from a bridge-filed issue or has none.
           if [ -z "$ROUTE" ]; then
-            ROUTE=$(printf '%s' "${PR_BODY:-}" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
+            if printf '%s' "${PR_BODY:-}" | grep -q '<!-- case-scaffold -->' \
+               && [ "${HEAD_REF:-}" = "case/scaffold" ] \
+               && [ "${BASE_EMPTY:-0}" = "1" ]; then
+              ROUTE=$(printf '%s' "${PR_BODY:-}" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
+            elif printf '%s' "${PR_BODY:-}" | grep -q '<!-- case-routing '; then
+              echo "routing marker in the PR body ignored: this is not a create-lane scaffold into an empty repo"
+            fi
           fi
           if [ -n "$ROUTE" ]; then
             CH=$(printf '%s' "$ROUTE" | jq -r '.channel // empty' 2>/dev/null || true)
@@ -451,12 +561,17 @@ jobs:
             || echo "::warning::notify relay failed"
 
       - name: Auto-merge — test gate (no tokens in env; PR code runs here)
+        id: testgate
         if: >-
           steps.tier.outputs.tier != '' &&
           ((contains(env.AUTO_MERGE_TIERS, steps.tier.outputs.tier) && steps.routing.outputs.channel != '') ||
            (steps.tier.outputs.tier == 'c1' && env.AUTONOMOUS_C1_MERGE == 'true'))
         run: |
           set -euo pipefail
+          # The PR's own code runs next. It must not be able to ask GitHub for this
+          # job's identity token, which is what buys a repo token from the minter
+          # (22 Dec 2026).
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           # This repo's own tests are part of the gate, not just hosted checks.
           #
           # The package manager comes from the lockfile, not an assumption.
@@ -560,7 +675,7 @@ jobs:
             || echo "::warning::notify relay failed"
 
       - name: Report failure on the PR
-        if: failure()
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ steps.repo-token.outputs.token }}
           PR_NUM: ${{ github.event.pull_request.number }}
@@ -568,6 +683,38 @@ jobs:
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/comments" \
             -f body="CASE Merge run failed: ${RUN_URL} — classification or auto-merge did not complete; the PR is untouched and a human can take it from here." >/dev/null || true
+
+      # 22 Dec 2026: this lane tells the requester "it merges by itself once checks
+      # pass". When it did not, only the PR heard about it; the person in Slack was
+      # left waiting. Same relay as the confirmed-merge notice below.
+      - name: Notify thread (automatic merge failed)
+        if: >-
+          (failure() || cancelled()) &&
+          steps.routing.outputs.channel != '' && steps.routing.outputs.thread != ''
+        env:
+          GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
+          TESTS: ${{ steps.testgate.outcome }}
+          MERGE: ${{ steps.automerge.outcome }}
+          CH: ${{ steps.routing.outputs.channel }}
+          TH: ${{ steps.routing.outputs.thread }}
+          RQ: ${{ steps.routing.outputs.requester }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          . "$RUNNER_TEMP/case/minter.sh"
+          case "${TESTS:-}:${MERGE:-}" in
+            failure:*)   WHY="the repo's own tests did not pass" ;;
+            *:failure)   WHY="a check on it failed, or it conflicts with newer changes" ;;
+            cancelled:*|*:cancelled) WHY="its checks took too long and the run was stopped" ;;
+            *)           WHY="the merge run stopped before it got that far" ;;
+          esac
+          MENTION=""; [ -n "${RQ:-}" ] && MENTION="<@${RQ}> "
+          TEXT="${MENTION}<${PR_URL}|PR #${PR_NUM}> did not merge: ${WHY}. Nothing changed. Reply here if you want me to read the log and fix it, or an engineer with write access can take it on GitHub."
+          FN="notify/queue/$(echo "$GITHUB_REPOSITORY" | tr '/' '-')-pr${PR_NUM}-${GITHUB_RUN_ID}-failed.json"
+          jq -n --arg c "$CH" --arg t "$TH" --arg x "$TEXT" '{channel:$c,thread:$t,text:$x}' > "$RUNNER_TEMP/case/queue.json"
+          minter_hub put "${FN}" "$RUNNER_TEMP/case/queue.json" "notify" >/dev/null \
+            || echo "::warning::notify relay failed"
 
   # A person pushed to a CASE branch. Their commits are not CASE's work, so the
   # PR leaves every automatic lane: tier labels come off, one comment says why,
@@ -667,7 +814,9 @@ jobs:
           echo "human push by ${WHO}: PR #${PR_NUM} removed from the CASE lanes"
 
   confirmed-merge:
+    needs: provenance
     if: >-
+      !cancelled() && needs.provenance.outputs.ok != 'false' &&
       github.event.action == 'labeled' &&
       github.event.label.name == 'case-confirmed' &&
       (github.event.pull_request.user.login == 'breeze-case[bot]' ||
@@ -746,6 +895,68 @@ jobs:
           echo "::add-mask::$TOK"
           echo "token=$TOK" >> "$GITHUB_OUTPUT"
 
+      # Same rule as the classify job's routing step (23 Nov 2026, finding
+      # 1qtkCw): the marker counts when CASE's bridge filed the originating
+      # issue, or when the PR is a create-lane scaffold into an empty repo.
+      # Before this, both notify steps below read the marker from ANY issue
+      # author and from any PR body, so the thread CASE spoke in was chosen by
+      # whoever wrote that text. Runs even after a failure, because the
+      # "merge failed" notice needs it; reads fall back to the job's own
+      # read-only token when no repo token was minted.
+      - name: Slack routing (bridge-filed issue, or a provable scaffold)
+        id: routing
+        if: always()
+        env:
+          GH_TOKEN: ${{ steps.repo-token.outputs.token || github.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -uo pipefail
+          NUM=$(printf '%s' "${PR_BODY:-}" | grep -oiE '(closes|fixes|resolves|addresses issue) #[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
+          CH=""; TH=""; RQ=""; ROUTE=""
+          if [ -n "$NUM" ]; then
+            IJ=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${NUM}" 2>/dev/null || echo '{}')
+            IA=$(printf '%s' "$IJ" | jq -r '.user.login // ""' 2>/dev/null || true)
+            case "$IA" in
+              'breeze-case-bridge[bot]'|'breeze-case-bridge-core[bot]')
+                BODY=$(printf '%s' "$IJ" | jq -r '.body // ""')
+                ROUTE=$(printf '%s' "$BODY" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true) ;;
+              *) echo "routing marker ignored: issue #${NUM} was filed by ${IA:-nobody}, not by CASE's bridge" ;;
+            esac
+          fi
+          if [ -z "$ROUTE" ] && printf '%s' "${PR_BODY:-}" | grep -q '<!-- case-scaffold -->' \
+             && [ "${HEAD_REF:-}" = "case/scaffold" ]; then
+            # Is the base branch still an empty CASE-created repo? Same file
+            # list as the classify job's base_empty, read through the API
+            # because this job's checkout is the PR head only.
+            BASE_EMPTY=0
+            TREE=$(gh api "repos/${GITHUB_REPOSITORY}/git/trees/${BASE_REF}?recursive=1" 2>/dev/null || echo '{}')
+            if [ "$(printf '%s' "$TREE" | jq -r 'if (.tree|type)=="array" and .truncated==false then "ok" else "no" end' 2>/dev/null || echo no)" = "ok" ]; then
+              if [ -z "$(printf '%s' "$TREE" | jq -r '.tree[] | select(.type=="blob") | .path' | grep -vE '^(\.github/|CLAUDE\.md$|README(\.md)?$|\.gitignore$|LICENSE(\.md)?$)' || true)" ]; then
+                BASE_EMPTY=1
+              fi
+            fi
+            if [ "$BASE_EMPTY" = "1" ]; then
+              ROUTE=$(printf '%s' "${PR_BODY:-}" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
+            else
+              echo "routing marker in the PR body ignored: the base branch is not an empty CASE-created repo"
+            fi
+          fi
+          if [ -n "$ROUTE" ]; then
+            CH=$(printf '%s' "$ROUTE" | jq -r '.channel // empty' 2>/dev/null || true)
+            TH=$(printf '%s' "$ROUTE" | jq -r '.thread // empty' 2>/dev/null || true)
+            RQ=$(printf '%s' "$ROUTE" | jq -r '.requester // empty' 2>/dev/null || true)
+          fi
+          # Shapes only: a Slack channel id, a Slack message ts, a Slack user id.
+          printf '%s' "$CH" | grep -qE '^[CDG][A-Z0-9]{6,}$' || CH=""
+          printf '%s' "$TH" | grep -qE '^[0-9]{10}\.[0-9]{6}$' || TH=""
+          printf '%s' "$RQ" | grep -qE '^[UW][A-Z0-9]{6,}$' || RQ=""
+          {
+            echo "channel=$CH"
+            echo "thread=$TH"
+            echo "requester=$RQ"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify tier labels (C3 never merges here)
         env:
@@ -769,6 +980,10 @@ jobs:
       - name: Test gate (no tokens in env; PR code runs here)
         run: |
           set -euo pipefail
+          # The PR's own code runs next. It must not be able to ask GitHub for this
+          # job's identity token, which is what buys a repo token from the minter
+          # (22 Dec 2026).
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           if [ -f package.json ] && jq -e '.scripts.test' package.json >/dev/null; then
             (npm ci --no-audit --no-fund || npm install --no-audit --no-fund) >/dev/null 2>&1
             npm test
@@ -807,28 +1022,16 @@ jobs:
       - name: Notify thread (merged)
         env:
           GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
-          REPO_TOKEN: ${{ steps.repo-token.outputs.token }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          CH: ${{ steps.routing.outputs.channel }}
+          TH: ${{ steps.routing.outputs.thread }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_NUM: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           . "$RUNNER_TEMP/case/minter.sh"
-          NUM=$(printf '%s' "${PR_BODY:-}" | grep -oiE '(closes|fixes|resolves|addresses issue) #[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
-          CH=""; TH=""; ROUTE=""
-          if [ -n "$NUM" ]; then
-            BODY=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/issues/${NUM}" --jq '.body // ""' || true)
-            ROUTE=$(printf '%s' "$BODY" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
-          fi
-          # Fallback: create-lane PRs carry the marker in the PR body (6 Sep 2026).
-          if [ -z "$ROUTE" ]; then
-            ROUTE=$(printf '%s' "${PR_BODY:-}" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
-          fi
-          if [ -n "$ROUTE" ]; then
-            CH=$(printf '%s' "$ROUTE" | jq -r '.channel // empty' 2>/dev/null || true)
-            TH=$(printf '%s' "$ROUTE" | jq -r '.thread // empty' 2>/dev/null || true)
-          fi
-          { [ -n "$CH" ] && [ -n "$TH" ]; } || exit 0
+          # Routing comes from the "Slack routing" step above (bridge-filed
+          # issue, or a provable scaffold); nothing is parsed here any more.
+          { [ -n "${CH:-}" ] && [ -n "${TH:-}" ]; } || exit 0
           TEXT="Done — <${PR_URL}|PR #${PR_NUM}> is merged. If this tool auto-deploys, your change is rolling out now."
           FN="notify/queue/$(echo "$GITHUB_REPOSITORY" | tr '/' '-')-pr${PR_NUM}-${GITHUB_RUN_ID}-merged.json"
           B64=$(jq -n --arg c "$CH" --arg t "$TH" --arg x "$TEXT" '{channel:$c,thread:$t,text:$x}' | base64 -w0)
@@ -837,7 +1040,7 @@ jobs:
             || echo "::warning::notify relay failed"
 
       - name: Report failure on the PR
-        if: failure()
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ steps.repo-token.outputs.token }}
           PR_NUM: ${{ github.event.pull_request.number }}
@@ -850,30 +1053,23 @@ jobs:
       # must hear it in the SAME thread, with what failed (6 Sep 2026: a
       # test-gate failure went only to the PR and Marty waited ten minutes).
       - name: Notify thread (merge failed)
-        if: failure()
+        if: failure() || cancelled()
         env:
           GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
           REPO_TOKEN: ${{ steps.repo-token.outputs.token }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          CH: ${{ steps.routing.outputs.channel }}
+          TH: ${{ steps.routing.outputs.thread }}
+          RQ: ${{ steps.routing.outputs.requester }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_NUM: ${{ github.event.pull_request.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
           . "$RUNNER_TEMP/case/minter.sh"
-          NUM=$(printf '%s' "${PR_BODY:-}" | grep -oiE '(closes|fixes|resolves|addresses issue) #[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
-          ROUTE=""
-          if [ -n "$NUM" ]; then
-            BODY=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/issues/${NUM}" --jq '.body // ""' 2>/dev/null || true)
-            ROUTE=$(printf '%s' "$BODY" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
-          fi
-          [ -n "$ROUTE" ] || ROUTE=$(printf '%s' "${PR_BODY:-}" | grep -oE '<!-- case-routing \{[^>]*\} -->' | head -1 | sed 's/<!-- case-routing //; s/ -->//' || true)
-          CH=$(printf '%s' "$ROUTE" | jq -r '.channel // empty' 2>/dev/null || true)
-          TH=$(printf '%s' "$ROUTE" | jq -r '.thread // empty' 2>/dev/null || true)
-          RQ=$(printf '%s' "$ROUTE" | jq -r '.requester // empty' 2>/dev/null || true)
-          { [ -n "$CH" ] && [ -n "$TH" ]; } || exit 0
+          # Routing comes from the "Slack routing" step above.
+          { [ -n "${CH:-}" ] && [ -n "${TH:-}" ]; } || exit 0
           # Name the failed step: the test gate is the usual one.
-          STEP=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --jq '[.jobs[].steps[] | select(.conclusion=="failure") | .name] | first // "a step"' 2>/dev/null || echo "a step")
+          STEP=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --jq '[.jobs[].steps[] | select(.conclusion=="failure" or .conclusion=="cancelled") | .name] | first // "a step"' 2>/dev/null || echo "a step")
           MENTION=""; [ -n "$RQ" ] && MENTION="<@${RQ}> "
           TEXT="${MENTION}I couldn't merge <${PR_URL}|PR #${PR_NUM}>: the \"${STEP}\" step failed, so nothing changed. Ask me what went wrong and I'll read the log, or an engineer with write access can merge it on GitHub."
           FN="notify/queue/$(echo "$GITHUB_REPOSITORY" | tr '/' '-')-pr${PR_NUM}-${GITHUB_RUN_ID}-failed.json"
