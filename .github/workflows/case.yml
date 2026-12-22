@@ -25,13 +25,14 @@ permissions:
 # cancels the one before it, so a comment that asks CASE for nothing must not
 # join the group: until 22 Dec 2026 any comment on a busy issue could knock a
 # waiting /case out of the queue, and nobody was told. Events the job below
-# would skip get a group of their own.
+# would skip get a group of their own. The first suffix must not be empty: an
+# empty string counts as false here, and every run would get its own group.
 concurrency:
   group: >-
     case-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}${{
     ((github.event_name == 'issues' && github.event.label.name == 'case') ||
     (github.event_name != 'issues' && contains(github.event.comment.body, '/case')))
-    && '' || format('-skipped-{0}', github.run_id) }}
+    && '-run' || format('-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -369,7 +370,7 @@ jobs:
           # be able to hand the agent a connection. The action's own --mcp-config
           # (its GitHub tools) is unaffected.
           claude_args: |
-            --model ${{ vars.CASE_MODEL || 'claude-sonnet-5-5' }}
+            --model ${{ vars.CASE_MODEL || 'claude-sonnet-5-6' }}
             --max-turns 150
             --strict-mcp-config
             --settings ${{ runner.temp }}/case/settings.json
