@@ -21,8 +21,17 @@ permissions:
   issues: write    # only so the failure reporter can still speak when no token was minted (25 Sep 2026)
   id-token: write   # the OIDC token IS the credential now (WIF + minter)
 
+# One run at a time per issue or PR. GitHub keeps ONE waiting run per group and
+# cancels the one before it, so a comment that asks CASE for nothing must not
+# join the group: until 22 Dec 2026 any comment on a busy issue could knock a
+# waiting /case out of the queue, and nobody was told. Events the job below
+# would skip get a group of their own.
 concurrency:
-  group: case-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  group: >-
+    case-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}${{
+    ((github.event_name == 'issues' && github.event.label.name == 'case') ||
+    (github.event_name != 'issues' && contains(github.event.comment.body, '/case')))
+    && '' || format('-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -119,6 +128,70 @@ jobs:
           echo "::add-mask::$TOK"
           echo "token=$TOK" >> "$GITHUB_OUTPUT"
 
+      # WHOSE CODE IS THIS RUN ABOUT TO TOUCH? (21 Nov 2026, Claude Security
+      # finding eDyfqX.) A /case comment on a pull request makes the action check
+      # out that PR's branch. On CASE's own PR that is CASE's own work. On anyone
+      # else's PR it is code this workflow has never seen, and the agent could
+      # run it (npm test, node, a project hook) while holding the repo token.
+      # People do use /case on their own and each other's PRs (payment_dashboard
+      # #2887, breeze-docs #83), so the run is not refused. It is run READ-AND-
+      # EDIT ONLY: the agent can read, edit, commit, push and comment, but
+      # nothing from that branch is executed and the branch's own Claude
+      # settings (hooks) are not loaded.
+      #   trusted   = not a PR at all (default-branch checkout), or a PR opened
+      #               by CASE, on a case/ branch of this repo, where every push
+      #               to that branch was CASE's (GitHub's push record, which a
+      #               forged commit author cannot fake).
+      #   untrusted = everything else, including any check that could not be
+      #               completed.
+      - name: Whose code is this run about to touch?
+        id: target
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          NUM: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ON_PR: ${{ (github.event.issue.pull_request || github.event.pull_request) && 'true' || 'false' }}
+        run: |
+          set -uo pipefail
+          mode=trusted
+          why="not a pull request, so the checkout is the default branch"
+          if [ "$ON_PR" = "true" ]; then
+            mode=untrusted
+            why="the pull request could not be read"
+            if [[ "${NUM:-}" =~ ^[0-9]+$ ]] && PR=$(gh api "repos/${REPO}/pulls/${NUM}" 2>/dev/null); then
+              author=$(jq -r '.user.login // ""' <<<"$PR")
+              head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$PR")
+              ref=$(jq -r '.head.ref // ""' <<<"$PR")
+              if [ "$author" != "breeze-case[bot]" ] && [ "$author" != "breeze-case-core[bot]" ]; then
+                why="the pull request was not opened by CASE"
+              elif [ "$head_repo" != "$REPO" ]; then
+                why="the branch lives in another repository"
+              elif [[ "$ref" != case/* ]]; then
+                why="the branch is not a case/ branch"
+              elif ACT=$(gh api --paginate -X GET "repos/${REPO}/activity" -f ref="refs/heads/${ref}" -f per_page=100 2>/dev/null | jq -s 'add // []' 2>/dev/null); then
+                n=$(jq 'length' <<<"$ACT" 2>/dev/null || echo 0)
+                others=$(jq -r '[.[] | (.actor.login // "unknown") | select(. != "breeze-case[bot]" and . != "breeze-case-core[bot]")] | length' <<<"$ACT" 2>/dev/null || echo 1)
+                if [ "${n:-0}" -gt 0 ] && [ "${others:-1}" = "0" ]; then
+                  mode=trusted
+                  why="a CASE pull request, and every push to its branch was made by CASE"
+                elif [ "${n:-0}" -eq 0 ]; then
+                  why="no push record could be read for the branch"
+                else
+                  why="someone other than CASE has pushed to the branch"
+                fi
+              else
+                why="the push record for the branch could not be read"
+              fi
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = "untrusted" ]; then
+            echo "extra_args=--setting-sources user" >> "$GITHUB_OUTPUT"
+          else
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
+          fi
+          echo "::notice::CASE run mode: ${mode} (${why})"
+
       - uses: actions/checkout@v6
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -155,6 +228,8 @@ jobs:
           fi
       - name: Write CASE permission policy (workflow-borne, run-scoped)
         if: steps.dedupe.outputs.skip != 'true'
+        env:
+          MODE: ${{ steps.target.outputs.mode }}
         run: |
           mkdir -p "$RUNNER_TEMP/case"
           cat > "$RUNNER_TEMP/case/settings.json" <<'JSON'
@@ -183,6 +258,7 @@ jobs:
                 "Read(**/.npmrc)", "Read(**/.netrc)", "Read(**/service-account*.json)",
                 "Read(**/*secret*)", "Read(**/*credential*)",
                 "Read(.git/config)", "Read(**/.git/config)", "Read(**/.git-credentials)",
+                "Edit(.git/**)", "Write(.git/**)", "Edit(**/.git/**)", "Write(**/.git/**)",
                 "Bash(git merge:*)", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(git remote:*)",
                 "Bash(curl:*)", "Bash(wget:*)", "Bash(nc:*)", "Bash(ncat:*)", "Bash(scp:*)",
                 "WebFetch", "WebSearch"
@@ -190,6 +266,32 @@ jobs:
             }
           }
           JSON
+          # Untrusted target (see "Whose code is this run about to touch?"):
+          # replace the allow list with one that executes nothing from the tree.
+          # No package manager, interpreter, test runner, dev server or
+          # screenshot tool; reading, editing, git and gh only.
+          if [ "$MODE" = "untrusted" ]; then
+            jq '.permissions.allow = [
+                  "Read", "Glob", "Grep", "Edit", "Write",
+                  "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+                  "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(git branch:*)",
+                  "Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)",
+                  "Bash(gh pr create:*)", "Bash(gh pr list:*)", "Bash(gh pr view:*)",
+                  "Bash(gh pr checks:*)", "Bash(gh run view:*)", "Bash(gh run list:*)",
+                  "Bash(gh issue list:*)", "Bash(gh issue view:*)", "Bash(gh issue comment:*)",
+                  "Bash(mkdir:*)", "Bash(cp:*)", "Bash(ls:*)"
+                ]
+                | .permissions.deny += [
+                  "Bash(npm:*)", "Bash(npx:*)", "Bash(pnpm:*)", "Bash(yarn:*)", "Bash(bun:*)",
+                  "Bash(node:*)", "Bash(deno:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pip:*)",
+                  "Bash(pip3:*)", "Bash(pytest:*)", "Bash(go:*)", "Bash(cargo:*)", "Bash(dotnet:*)",
+                  "Bash(make:*)", "Bash(bash:*)", "Bash(sh:*)", "Bash(zsh:*)", "Bash(env:*)",
+                  "Bash(case-screenshot:*)"
+                ]' "$RUNNER_TEMP/case/settings.json" > "$RUNNER_TEMP/case/settings.untrusted.json" \
+              && mv "$RUNNER_TEMP/case/settings.untrusted.json" "$RUNNER_TEMP/case/settings.json" \
+              || { echo "::error::could not write the restricted policy"; exit 1; }
+            echo "policy: read-and-edit only (nothing from the branch is executed)"
+          fi
 
       - name: Fetch CASE memory from hub (via the minter)
         if: steps.dedupe.outputs.skip != 'true'
@@ -218,9 +320,42 @@ jobs:
           mkdir -p "$RUNNER_TEMP/case-attachments"
           echo "CASE_ATTACH_DIR=$RUNNER_TEMP/case-attachments" >> "$GITHUB_ENV"
 
+      - name: Keep credentials out of the commands the agent runs
+        # 23 Nov 2026, Claude Security finding 2WhTDY; this form 22 Dec 2026. The
+        # permission policy names commands, and node/python3 can do anything curl
+        # can, so a command the agent was talked into must not find the model key
+        # or this job's identity token in its environment. Claude Code runs every
+        # shell command through CLAUDE_CODE_SHELL_PREFIX; this wrapper drops those
+        # variables, by name and by value, and changes nothing else. GH_TOKEN stays:
+        # git and gh need it.
+        # Why not CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: piloted the same day, and on a
+        # Linux runner it also forces a command sandbox that blocked git and the
+        # screenshot folder. This is a speed bump, not a wall: a determined command
+        # can still look at other processes on the runner.
+        if: steps.dedupe.outputs.skip != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/case"
+          cat > "$RUNNER_TEMP/case/clean-env.sh" <<'SH'
+          #!/usr/bin/env bash
+          # usage: clean-env.sh <command string>
+          key="${ANTHROPIC_API_KEY:-}"
+          while IFS= read -r -d '' kv; do
+            n="${kv%%=*}"; v="${kv#*=}"
+            case "$n" in
+              ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|ACTIONS_ID_TOKEN_REQUEST_*|ACTIONS_RUNTIME_*|INPUT_ANTHROPIC_API_KEY|INPUT_CLAUDE_CODE_OAUTH_TOKEN|ALL_INPUTS)
+                unset "$n" ;;
+              *) [ "${#key}" -ge 8 ] && [[ "$v" == *"$key"* ]] && unset "$n" ;;
+            esac
+          done < <(env -0)
+          unset key n v kv CLAUDE_CODE_SHELL_PREFIX
+          exec bash -c "$*"
+          SH
+          chmod 755 "$RUNNER_TEMP/case/clean-env.sh"
+          echo "CLAUDE_CODE_SHELL_PREFIX=$RUNNER_TEMP/case/clean-env.sh" >> "$GITHUB_ENV"
+
       - name: Run CASE
         if: steps.dedupe.outputs.skip != 'true'
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67  # v1 as of 21 Nov 2026; pinned so the checkout behaviour relied on above cannot change underneath
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ steps.app-token.outputs.token }}
@@ -238,7 +373,8 @@ jobs:
             --max-turns 150
             --strict-mcp-config
             --settings ${{ runner.temp }}/case/settings.json
-            --append-system-prompt "You are CASE, a governed coding agent. You open PRs for human review and NEVER merge; branch prefix 'case/'. Do not touch .github/workflows, secrets, deploy config, or the case hub repo. If your task came from an issue (label trigger) and you completed code work: after pushing your branch you MUST open the pull request yourself with 'gh pr create' (allowlisted), titled '[CASE] ...' and including 'Closes #<issue>'. Never finish by offering a compare/create-PR link. When the request asks for a screenshot, a visual check, or what something looks like: render the change and save PNGs into ${{ runner.temp }}/case-attachments with descriptive file names. The requester receives those files in their Slack thread automatically, so name each file and say what it shows in your final comment. Build a throwaway harness outside the repo tree, under ${{ runner.temp }}, never committed and never pushed, that mounts the changed component with its hooks and data mocked; or run the repo's own dev server if it renders without credentials. Serve on localhost and capture with case-screenshot when that command exists on the runner, otherwise with npx playwright screenshot after npx playwright install chromium. Push no code unless code changes were also asked for. Never screenshot a page that shows real customer or merchant data. If your change alters anything a person sees in a browser (a component, a page, styles, copy), save screenshots of the result into ${{ runner.temp }}/case-attachments even when nobody asked for them; front-end reviewers expect to see the change before they review it, and the files you save there are posted on your pull request for you. Before you open a pull request or push to a pull request branch, run the repository's own lint, format and type checks the way its CI does: read the scripts in package.json (for example lint:ci, lint, type-check, format-check) or the repo's equivalent, run them, and fix every problem they report in the files you changed. Say in the pull request body or your comment which check commands you ran and whether they passed; if one could not run, say which one and why. When asked to fix a failing check, read it first with 'gh pr checks <number>' and 'gh run view <run id> --log-failed' instead of guessing. Before you finish, your comment MUST say what you did, what you could not do, and the exact command or tool that was refused if anything was; finishing with an empty or header-only comment is a failure."
+            ${{ steps.target.outputs.extra_args }}
+            --append-system-prompt "You are CASE, a governed coding agent. You open PRs for human review and NEVER merge; branch prefix 'case/'. Do not touch .github/workflows, secrets, deploy config, or the case hub repo. If your task came from an issue (label trigger) and you completed code work: after pushing your branch you MUST open the pull request yourself with 'gh pr create' (allowlisted), titled '[CASE] ...' and including 'Closes #<issue>'. Never finish by offering a compare/create-PR link. When the request asks for a screenshot, a visual check, or what something looks like: render the change and save PNGs into ${{ runner.temp }}/case-attachments with descriptive file names. The requester receives those files in their Slack thread automatically, so name each file and say what it shows in your final comment. Build a throwaway harness outside the repo tree, under ${{ runner.temp }}, never committed and never pushed, that mounts the changed component with its hooks and data mocked; or run the repo's own dev server if it renders without credentials. Serve on localhost and capture with case-screenshot when that command exists on the runner, otherwise with npx playwright screenshot after npx playwright install chromium. Push no code unless code changes were also asked for. Never screenshot a page that shows real customer or merchant data. If your change alters anything a person sees in a browser (a component, a page, styles, copy), save screenshots of the result into ${{ runner.temp }}/case-attachments even when nobody asked for them; front-end reviewers expect to see the change before they review it, and the files you save there are posted on your pull request for you. Before you open a pull request or push to a pull request branch, run the repository's own lint, format and type checks the way its CI does: read the scripts in package.json (for example lint:ci, lint, type-check, format-check) or the repo's equivalent, run them, and fix every problem they report in the files you changed. Say in the pull request body or your comment which check commands you ran and whether they passed; if one could not run, say which one and why. When asked to fix a failing check, read it first with 'gh pr checks <number>' and 'gh run view <run id> --log-failed' instead of guessing. Before you finish, your comment MUST say what you did, what you could not do, and the exact command or tool that was refused if anything was; finishing with an empty or header-only comment is a failure.${{ steps.target.outputs.mode == 'untrusted' && ' THIS RUN IS READ-AND-EDIT ONLY: the pull request branch contains work that is not only yours, so nothing from it may be executed. Installs, tests, builds, scripts, dev servers and screenshots are refused in this run. Read and edit files, commit, push to the pull request branch and comment. Do not try other ways to run code. State in your comment that tests were not run because this is not a CASE-only branch.' || '' }}"
 
       - name: Scrub what leaves the runner (transcript + attachments)
         id: scrub
@@ -456,8 +592,19 @@ jobs:
               && echo "hub: memory updated" || echo "::warning::hub memory write failed"
           fi
           if [ -s .case/ledger-row.md ]; then
-            minter_hub append "ledger.md" .case/ledger-row.md "run ${{ github.run_id }}" >/dev/null \
-              && echo "hub: ledger appended" || echo "::warning::hub ledger append failed"
+            # 23 Nov 2026 (Claude Security finding 014ACZUZ, hub write-back): the
+            # agent writes this file and the ledger is shared by the whole
+            # fleet. Only ONE table row, about a pull request of THIS
+            # repository, is appended; anything else stays on the runner.
+            ROW=$(grep -v '^[[:space:]]*$' .case/ledger-row.md | head -3)
+            if [ "$(printf '%s\n' "$ROW" | wc -l | tr -d ' ')" = "1" ] && [ "${#ROW}" -le 1000 ] \
+               && printf '%s' "$ROW" | grep -qE "^\| 20[0-9]{2}-[0-9]{2}-[0-9]{2} \| (${GITHUB_REPOSITORY%%/*}/)?${REPO_NAME} \| \[#[0-9]+\]\(https://github\.com/${GITHUB_REPOSITORY}/pull/[0-9]+\) \|"; then
+              printf '%s\n' "$ROW" > "$RUNNER_TEMP/case/ledger-row.md"
+              minter_hub append "ledger.md" "$RUNNER_TEMP/case/ledger-row.md" "run ${{ github.run_id }}" >/dev/null \
+                && echo "hub: ledger appended" || echo "::warning::hub ledger append failed"
+            else
+              echo "::warning::ledger row not appended: it is not a single table row about a pull request of this repository"
+            fi
           fi
 
       - name: Report run failure on the triggering thread
@@ -468,8 +615,10 @@ jobs:
         # canary b: the WIF step died and this step was skipped, so the requester
         # saw nothing). Falls back to the job's own token, which can comment on
         # issues; a comment from github-actions[bot] carries no "/case" so it
-        # cannot re-trigger this workflow.
-        if: failure()
+        # cannot re-trigger this workflow. cancelled() too (22 Dec 2026): a run
+        # that hits the job's time limit counts as cancelled, not failed, and
+        # the requester heard nothing.
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
