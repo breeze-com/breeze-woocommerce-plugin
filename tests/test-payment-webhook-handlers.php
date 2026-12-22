@@ -165,6 +165,12 @@ check_eq( true, $gw->is_available(), 'USD in default list → available' );
 $wc_currency = 'EUR';
 check_eq( true, $gw->is_available(), 'EUR in default list → available' );
 
+$wc_currency = 'SGD';
+check_eq( true, $gw->is_available(), 'SGD in default list → available' );
+
+$wc_currency = 'CAD';
+check_eq( true, $gw->is_available(), 'CAD in default list → available' );
+
 // breeze_supported_currencies filter can extend the list.
 $apply_filters_overrides['breeze_supported_currencies'] = array( 'USD', 'EUR', 'SGD', 'CAD', 'GBP' );
 $wc_currency = 'GBP';

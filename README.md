@@ -17,7 +17,7 @@
 - ✅ Refunds (partial + full) via Breeze API
 - ✅ Discount/coupon support — discounted prices sent automatically
 - ✅ Test mode and live mode support
-- ✅ Currency validation (USD, extensible via filter)
+- ✅ Currency validation (USD, EUR, SGD, CAD; extensible via filter)
 - ✅ HPOS (High-Performance Order Storage) compatible
 - ✅ WooCommerce Blocks compatible
 - ✅ Multisite compatible
@@ -296,7 +296,7 @@ _Historical per-test breakdown of the core suite; see the suite summary above fo
 | 90 | Refund rejects invalid amounts (zero, negative, null, valid) | 4 |
 | 91 | Refund requires stored payment page ID | 2 |
 | 92 | Refund API endpoint correctly constructed | 1 |
-| 93 | Currency validation — USD supported, EUR/GBP/JPY blocked by default | 4 |
+| 93 | Currency validation — USD/EUR/SGD/CAD supported, GBP/JPY blocked by default | 6 |
 | 94 | Debug logging redacts sensitive fields (billingEmail removed, customer redacted, non-sensitive preserved) | 3 |
 | 95 | Partial refund — half of $99.98 order = 4999 cents | 3 |
 | 96 | Full refund — complete $149.97 order = 14997 cents | 2 |
@@ -430,7 +430,7 @@ Note: `amount` is in **cents** (e.g. $559.96 = 55996). The example shows a 20% d
 |--------|-------------|---------|
 | `woocommerce_breeze_gateway_icon` | Override gateway icon URL | `add_filter('woocommerce_breeze_gateway_icon', fn() => '/my-icon.png')` |
 | `breeze_api_base_url` | Override API base URL | `add_filter('breeze_api_base_url', fn() => 'https://api.qa.breeze.cash')` |
-| `breeze_supported_currencies` | Add supported currencies | `add_filter('breeze_supported_currencies', fn($c) => array_merge($c, ['EUR']))` |
+| `breeze_supported_currencies` | Add supported currencies | `add_filter('breeze_supported_currencies', fn($c) => array_merge($c, ['GBP']))` |
 
 API base URL can also be overridden via constant:
 ```php
