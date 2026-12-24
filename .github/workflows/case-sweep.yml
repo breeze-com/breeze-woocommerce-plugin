@@ -216,11 +216,14 @@ jobs:
 
       - name: Run CASE sweep
         if: steps.backpressure.outputs.skip != 'true'
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67  # same pin as case.yml
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ steps.app-token.outputs.token }}
           branch_prefix: "case/"
+          # CASE's own App identity, as in case.yml (24 Dec 2026).
+          bot_id: ${{ github.repository_owner == 'beamo-co' && '293883575' || '292964093' }}
+          bot_name: ${{ github.repository_owner == 'beamo-co' && 'breeze-case-core[bot]' || 'breeze-case[bot]' }}
           track_progress: false
           prompt: |
             You are CASE on your nightly sweep of ${{ github.repository }}.
