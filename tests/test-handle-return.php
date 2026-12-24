@@ -359,6 +359,27 @@ check( in_array( '_breeze_return_tokens', $order30->deleted_meta, true ),
 check( $order30->save_count >= 1,
     'Fail path: save() called to persist token deletion' );
 
+// Already-paid order: the success and fail URLs share one token and the webhook
+// does not consume it, so a fail URL can still be visited after payment (e.g.
+// from an earlier checkout tab). It must not downgrade the paid order.
+$order31 = new Breeze_Return_Order_Stub( 31, array(
+    '_breeze_return_tokens' => array( 'tok31' ),
+), /* paid= */ true );
+$wc_order_stub = $order31;
+reset_cart();
+reset_notices();
+$_GET = array( 'order_id' => '31', 'status' => 'failed', 'token' => 'tok31' );
+$redirect31 = call_handle_return( $gw );
+
+check( empty( $order31->status_updates ),
+    'Already-paid order + fail: update_status not called' );
+check_eq( 'https://example.com/order-received/31/', $redirect31,
+    'Already-paid order + fail: redirect to order-received URL' );
+check( empty( $wc_notices ),
+    'Already-paid order + fail: no "not completed" notice' );
+check( in_array( '_breeze_return_tokens', $order31->deleted_meta, true ),
+    'Already-paid order + fail: token still consumed' );
+
 // ─── Group 7: Null cart (wc-api requests may have no cart) ─────────────────────
 //
 // WC()->cart is null on a wc-api request where the cart was not loaded. Both

@@ -1103,7 +1103,10 @@ class WC_Breeze_Payment_Gateway extends WC_Payment_Gateway {
         $order->delete_meta_data( '_breeze_return_token' );
         $order->save();
 
-        if ( 'success' === $status ) {
+        // A paid order takes the success path whatever the URL says: the fail URL
+        // shares the success URL's token and stays usable after the webhook has
+        // confirmed payment, and must not downgrade the order to failed.
+        if ( 'success' === $status || $order->is_paid() ) {
             
             // Do NOT call payment_complete() here — the webhook is the authoritative
             // confirmation of payment. Set to on-hold until the webhook fires.
