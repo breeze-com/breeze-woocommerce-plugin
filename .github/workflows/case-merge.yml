@@ -155,7 +155,7 @@ jobs:
         !contains(github.event.pull_request.labels.*.name, 'case-c2') &&
         !contains(github.event.pull_request.labels.*.name, 'case-c3')))
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 55   # 20 min of checks + 20 of follow-ups; under the tokens' hour (24 Dec 2026)
     steps:
       - name: Google identity for the minter (WIF → case-minter-caller)
         id: gauth
@@ -618,6 +618,7 @@ jobs:
           GH_TOKEN: ${{ steps.repo-token.outputs.token }}
           PR_NUM: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
           for _ in $(seq 1 60); do
@@ -638,6 +639,58 @@ jobs:
             sleep 20
           done
           [ "${PEND:-1}" = "0" ] || { echo "::error::checks did not finish in time"; exit 1; }
+          # Follow-ups still on their way onto this PR (24 Dec 2026). What a person
+          # adds in the thread before the PR exists is queued on the issue and relayed
+          # here as a /case comment, and a second run then pushes it to this branch.
+          # breeze-demo-generator#20 merged 90 seconds after it opened, before the
+          # relay, and three additions were lost. So: wait for the relay, then for the
+          # run it started. If that run pushes, the push starts a new round of this
+          # lane and this one steps aside. The run that built the branch read only the
+          # issue comments older than the `case` label that started it, so everything
+          # from that label on counts. Any read that fails counts as "not settled", so
+          # the PR is reported, never merged short. Comments go through files, trimmed:
+          # one shell argument holds 128 KB on Linux and a long thread is bigger.
+          ISSUE=""
+          if [[ "${HEAD_REF:-}" =~ ^case/issue-([0-9]+)- ]]; then ISSUE="${BASH_REMATCH[1]}"; fi
+          F="${RUNNER_TEMP:-/tmp}/case-followups"; mkdir -p "$F"
+          comments() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/$1/comments?per_page=100" \
+              --jq '.[] | {u: .user.login, at: .created_at, b: ((.body // "")[0:300])}' > "$2"
+          }
+          labelled() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/$1/events?per_page=100" \
+              --jq '.[] | select(.event == "labeled" and .label.name == "case") | .created_at' > "$2"
+          }
+          SETTLED=false
+          for _ in $(seq 1 "${FOLLOWUP_TRIES:-60}"); do
+            if NOW_SHA=$(gh pr view "$PR_NUM" --json headRefOid --jq .headRefOid) \
+               && comments "$PR_NUM" "$F/pr" \
+               && if [ -n "$ISSUE" ]; then comments "$ISSUE" "$F/issue" && labelled "$ISSUE" "$F/label"; else : > "$F/issue"; : > "$F/label"; fi; then
+              BUILT=$(sort "$F/label" | tail -1)
+              if [ "$NOW_SHA" != "$HEAD_SHA" ]; then
+                echo "the branch moved (a follow-up landed); the next round of this lane takes it"
+                echo "merged=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              WAIT=$(jq -nr --slurpfile pr "$F/pr" --slurpfile is "$F/issue" --arg built "$BUILT" '
+                def bridge: (.u == "breeze-case-bridge[bot]" or .u == "breeze-case-bridge-core[bot]");
+                def agent: (.u == "breeze-case[bot]" or .u == "breeze-case-core[bot]");
+                ([$is[] | select(bridge and (.b | contains("added before any pull request existed")) and .at >= $built) | .at] | max // "") as $queued
+                | ([$pr[] | select(bridge and (.b | startswith("/case "))) | .at] | max // "") as $relayed
+                | ([$pr[] | select(agent and (.b | contains("Claude finished"))) | .at] | max // "") as $answered
+                | ([$pr[] | select(agent and (.b | contains("Claude encountered an error"))) | .at] | max // "") as $failed
+                | if $queued > $relayed then "relay"
+                  elif $relayed > $answered and $failed > $relayed then "failed"
+                  elif $relayed > $answered then "run" else "none" end') || WAIT=unread
+              if [ "$WAIT" = "none" ]; then SETTLED=true; break; fi
+              if [ "$WAIT" = "failed" ]; then echo "the run for the follow-up failed"; break; fi
+              echo "follow-ups not settled yet (${WAIT})"
+            else
+              echo "could not read the PR or its issue; trying again"
+            fi
+            sleep "${FOLLOWUP_SLEEP:-20}"
+          done
+          [ "$SETTLED" = "true" ] || { echo "why=followup" >> "$GITHUB_OUTPUT"; echo "::error::a follow-up from the thread never landed on this PR; not merging without it"; exit 1; }
           # A hold set while checks ran wins: `case-hold` (Slack "escalate") or
           # `case-human-edited` (a person pushed) leave the PR for a human.
           HELD=$(gh pr view "$PR_NUM" --json labels --jq '[.labels[].name | select(. == "case-hold" or . == "case-human-edited")] | length')
@@ -695,6 +748,7 @@ jobs:
           GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
           TESTS: ${{ steps.testgate.outcome }}
           MERGE: ${{ steps.automerge.outcome }}
+          REASON: ${{ steps.automerge.outputs.why }}
           CH: ${{ steps.routing.outputs.channel }}
           TH: ${{ steps.routing.outputs.thread }}
           RQ: ${{ steps.routing.outputs.requester }}
@@ -711,6 +765,9 @@ jobs:
           esac
           MENTION=""; [ -n "${RQ:-}" ] && MENTION="<@${RQ}> "
           TEXT="${MENTION}<${PR_URL}|PR #${PR_NUM}> did not merge: ${WHY}. Nothing changed. Reply here if you want me to read the log and fix it, or an engineer with write access can take it on GitHub."
+          if [ "${REASON:-}" = "followup" ]; then
+            TEXT="${MENTION}I held back <${PR_URL}|PR #${PR_NUM}>: something you added in this thread never made it onto it, and merging would have left it out. Tell me again here what to add and I'll put it on the same PR."
+          fi
           FN="notify/queue/$(echo "$GITHUB_REPOSITORY" | tr '/' '-')-pr${PR_NUM}-${GITHUB_RUN_ID}-failed.json"
           jq -n --arg c "$CH" --arg t "$TH" --arg x "$TEXT" '{channel:$c,thread:$t,text:$x}' > "$RUNNER_TEMP/case/queue.json"
           minter_hub put "${FN}" "$RUNNER_TEMP/case/queue.json" "notify" >/dev/null \
