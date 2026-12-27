@@ -95,7 +95,8 @@ if ( ! function_exists( 'wc_get_orders' ) ) {
 }
 if ( ! function_exists( 'wc_create_order' ) ) {
 	function wc_create_order( $args = array() ) {
-		global $_test_orders, $_test_created_orders;
+		global $_test_orders, $_test_created_orders, $_test_create_order_error;
+		if ( $_test_create_order_error ) { return $_test_create_order_error; }
 		$order = new MockWCOrder( 9000 + count( $_test_created_orders ) );
 		if ( isset( $args['customer_id'] ) )          { $order->set_customer_id( $args['customer_id'] ); }
 		if ( isset( $args['payment_method'] ) )       { $order->set_payment_method( $args['payment_method'] ); }
@@ -310,12 +311,14 @@ $_test_post_meta      = array();
 $_test_notices        = array();
 $_test_orders         = array();
 $_test_created_orders = array();
+$_test_create_order_error = null;
 $_test_responses      = array();
 $_test_default_response = array( 'code' => 200, 'body' => '{}' );
 $_test_http_log       = array();
 
 function reset_test_state() {
-	global $_test_post_meta, $_test_notices, $_test_orders, $_test_created_orders, $_test_responses, $_test_http_log;
+	global $_test_post_meta, $_test_notices, $_test_orders, $_test_created_orders, $_test_responses, $_test_http_log, $_test_create_order_error;
+	$_test_create_order_error = null;
 	$_test_post_meta      = array();
 	$_test_notices        = array();
 	$_test_orders         = array();
@@ -807,6 +810,95 @@ $settings_prop->setValue( $gw19, array(
 ) );
 call_method( $gw19, 'load_runtime_settings' );
 check_eq( 'sk_test_SUBSCRIPTION', $api_key_prop->getValue( $gw19 ), 'test-mode api_key re-derived from current settings' );
+
+// ─── Test 20: non-PAID invoice statuses only annotate the order ──────────────
+
+echo "\n🧪 Test 20: CANCELED / PENDING / GRACE_PERIOD invoices add a note and change nothing else\n";
+
+foreach ( array( 'CANCELED', 'PENDING', 'GRACE_PERIOD' ) as $status ) {
+	reset_test_state();
+	$o20 = new MockWCOrder( 82 );
+	$o20->update_meta_data( '_breeze_subscription_id', 'sub_INV' );
+	$o20->update_status( 'processing' );
+	$_test_orders[82] = $o20;
+	call_method( make_gateway(), 'handle_invoice_status_updated_webhook', array( array(
+		'id'             => 'inv_20',
+		'status'         => $status,
+		'subscriptionId' => 'sub_INV',
+	) ) );
+	$notes20 = implode( ' ', $o20->get_notes() );
+	check( false !== strpos( $notes20, 'inv_20' ) && false !== strpos( $notes20, $status ), "$status → note names the invoice and status" );
+	check_eq( 'processing', $o20->get_status(), "$status → order status unchanged" );
+	check_eq( 0, count( $_test_created_orders ), "$status → no renewal order" );
+}
+
+// ─── Test 21: INCOMPLETE / SCHEDULED subscription statuses are note-only ─────
+
+echo "\n🧪 Test 21: INCOMPLETE / SCHEDULED subscription statuses add a note only\n";
+
+foreach ( array( 'INCOMPLETE', 'SCHEDULED' ) as $status ) {
+	reset_test_state();
+	$o21 = new MockWCOrder( 83 );
+	$o21->update_meta_data( '_breeze_subscription_id', 'sub_NOTE' );
+	$_test_orders[83] = $o21;
+	call_method( make_gateway(), 'handle_subscription_status_updated_webhook', array( array(
+		'id'                => 'sub_NOTE',
+		'status'            => $status,
+		'clientReferenceId' => 'order-83',
+	) ) );
+	check( false !== strpos( implode( ' ', $o21->get_notes() ), $status ), "$status → note names the status" );
+	check_eq( 'pending', $o21->get_status(), "$status → order status unchanged" );
+}
+
+// ─── Test 22: invoices that match no subscription touch nothing ──────────────
+
+echo "\n🧪 Test 22: invoices with a missing or unknown subscriptionId touch no order\n";
+
+foreach ( array( 'PAID', 'EXPIRED', 'PENDING' ) as $status ) {
+	foreach ( array( '' => 'missing', 'sub_UNKNOWN' => 'unknown' ) as $sub_id => $kind ) {
+		reset_test_state();
+		$o22 = new MockWCOrder( 84 );
+		$o22->update_meta_data( '_breeze_subscription_id', 'sub_OTHER' );
+		$_test_orders[84] = $o22;
+		$plain22 = new MockWCOrder( 86 ); // no subscription meta: an empty-id lookup would match it
+		$_test_orders[86] = $plain22;
+		call_method( make_gateway(), 'handle_invoice_status_updated_webhook', array( array(
+			'id'                => 'inv_22',
+			'status'            => $status,
+			'subscriptionId'    => $sub_id,
+			'previousInvoiceId' => 'inv_prev',
+		) ) );
+		check(
+			'pending' === $o22->get_status() && array() === $o22->get_notes()
+				&& 'pending' === $plain22->get_status() && array() === $plain22->get_notes()
+				&& array() === $_test_created_orders,
+			"$status with $kind subscriptionId → no note, status change or renewal"
+		);
+	}
+}
+
+// ─── Test 23: a failed renewal creation does not consume the invoice id ──────
+
+echo "\n🧪 Test 23: failed renewal creation leaves the invoice unrecorded, so a redelivery can succeed\n";
+
+reset_test_state();
+$o23 = new MockWCOrder( 85 );
+$o23->update_meta_data( '_breeze_subscription_id', 'sub_FAIL' );
+$o23->update_meta_data( '_breeze_invoice_id', 'inv_first' );
+$o23->update_status( 'processing' );
+$o23->add_item( new MockWCOrderItem( 101, 1, new MockWCProduct( 101 ) ) );
+$_test_orders[85] = $o23;
+$paid23 = array( 'id' => 'inv_23', 'status' => 'PAID', 'subscriptionId' => 'sub_FAIL', 'previousInvoiceId' => 'inv_first', 'amount' => 500 );
+
+$_test_create_order_error = new WP_Error( 'db', 'insert failed' );
+call_method( make_gateway(), 'handle_invoice_status_updated_webhook', array( $paid23 ) );
+check_eq( 0, count( $_test_created_orders ), 'creation error → no renewal order' );
+check_eq( 'inv_first', $o23->get_meta( '_breeze_invoice_id' ), 'creation error → original order invoice id untouched' );
+check_eq( 'processing', $o23->get_status(), 'creation error → original order status untouched' );
+
+$_test_create_order_error = null;
+call_method( make_gateway(), 'handle_invoice_status_updated_webhook', array( $paid23 ) );
+check_eq( 1, count( $_test_created_orders ), 'redelivery after the error → renewal created' );
 
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
