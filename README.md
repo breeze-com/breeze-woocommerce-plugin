@@ -1,7 +1,7 @@
 # Breeze Payment Gateway for WooCommerce
 [![WooCommerce](https://img.shields.io/badge/WooCommerce-6.0%2B-purple.svg)](https://woocommerce.com/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-blue.svg)](https://php.net/)
-[![Tests](https://img.shields.io/badge/tests-786%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-1319%20passing-brightgreen.svg)](#testing)
 [![Version](https://img.shields.io/badge/version-2.2.0-green.svg)](https://github.com/breeze-com/breeze-woocommerce-plugin)
 
 ![Breeze Payment Gateway](.github/images/banner_v2.png)
@@ -23,7 +23,7 @@
 - ✅ Multisite compatible
 - ✅ PHP 8.2+ compatible (no dynamic property deprecations)
 - ✅ PII-safe debug logging
-- ✅ 786 unit-test assertions across 13 suites + E2E test suite
+- ✅ 1,319 unit-test assertions across 30 suites + E2E test suite
 
 ## Installation
 
@@ -170,9 +170,9 @@ Both **partial** and **full** refunds are supported. Amounts are converted to ce
 
 ## Testing
 
-### Unit Tests — 786 assertions across 13 suites
+### Unit Tests — 1,319 assertions across 30 suites
 
-Each suite loads the real `WC_Breeze_Payment_Gateway` class with lightweight stubs (no WordPress/WooCommerce runtime) and exits non-zero on failure. They run on every PR and push to `main` via `.github/workflows/tests.yml`.
+Suites run standalone with lightweight stubs (no WordPress/WooCommerce runtime) and exit non-zero on failure. Most load the real plugin classes from `includes/`; `test-gateway.php` and `test-v201.php` test mocks and copies of the logic instead. They run on every PR and push to `main` via `.github/workflows/tests.yml`.
 
 | Suite | Covers | Assertions |
 |---|---|---|
@@ -181,14 +181,31 @@ Each suite loads the real `WC_Breeze_Payment_Gateway` class with lightweight stu
 | `test-line-items.php` | `build_line_items()` payload — per-unit split, rounding, skips, shipping, entry cap | 45 |
 | `test-crypto-tax.php` | Preferred-crypto param gating + merchant-calculated tax (`taxDetails`) | 13 |
 | `test-webhook-signature.php` | Webhook HMAC-SHA256 verification, recursive key sort, fail-closed cases | 12 |
-| `test-filter-gateway-icon.php` | `filter_gateway_icon_html()` — checkout icon sizing constraint | 11 |
-| `test-get-order-from-webhook.php` | `get_order_from_webhook()` — webhook-to-order resolution + pageId replay-protection | 16 |
-| `test-settings-validators.php` | Flexible-amount and percentage settings validators + private helper | 37 |
-| `test-payment-webhook-handlers.php` | `is_available()`, `handle_payment_failed/success_webhook()` — currency gate, idempotency | 24 |
-| `test-process-refund.php` | `process_refund()` — guards, API failure/success, response shapes, minor-units conversion | 30 |
-| `test-handle-return.php` | `handle_return()` — token verification, status transitions, cart clearing, redirects | 35 |
-| `test-expire-siblings.php` | `expire_sibling_payment_pages()` — early returns, sibling expiry, best-effort behaviour | 18 |
-| `test-subscriptions.php` | Subscription flow: detection, unsupported carts, checkout creation, webhook handlers | 76 |
+| `test-filter-gateway-icon.php` | `filter_gateway_icon_html()` — checkout icon sizing constraint | 10 |
+| `test-get-order-from-webhook.php` | `get_order_from_webhook()` — webhook-to-order resolution + pageId replay-protection | 15 |
+| `test-settings-validators.php` | Flexible-amount and percentage settings validators + private helper | 36 |
+| `test-payment-webhook-handlers.php` | `is_available()`, `handle_payment_failed/success_webhook()` — currency gate, idempotency | 25 |
+| `test-process-refund.php` | `process_refund()` — guards, API failure/success, response shapes, minor-units conversion | 33 |
+| `test-handle-return.php` | `handle_return()` — token verification, status transitions, cart clearing, redirects | 34 |
+| `test-expire-siblings.php` | `expire_sibling_payment_pages()` — early returns, sibling expiry, best-effort behaviour | 17 |
+| `test-subscriptions.php` | Subscription flow: detection, unsupported carts, checkout creation, webhook handlers | 103 |
+| `test-webhook-handler.php` | `webhook_handler()` — payload validation, signature gate, event routing | 38 |
+| `test-get-order-from-subscription-webhook.php` | Subscription webhook-to-order resolution + duplicate-invoice guard | 12 |
+| `test-subscription-error-paths.php` | Subscription checkout failure paths | 20 |
+| `test-subscription-form-fields.php` | Settings fields removed from and kept by the subscription gateway | 19 |
+| `test-process-payment.php` | `process_payment()` — missing order, API error, success redirect | 21 |
+| `test-create-payment-for-order.php` | `create_payment_for_order()` — errors, customer payload, order meta | 30 |
+| `test-payment-page-params.php` | Optional payment page params: tax details, flexible amount, crypto network/token | 25 |
+| `test-breeze-api-request.php` | `breeze_api_request()` — URL, auth header, methods, error handling | 22 |
+| `test-base-gateway-form-fields.php` | Gateway settings fields: keys, types, defaults, options | 82 |
+| `test-load-runtime-settings.php` | `load_runtime_settings()` — API key selection and value coercion | 35 |
+| `test-payment-fields.php` | `payment_fields()` — description and test-mode notice output | 21 |
+| `test-ajax-create-payment.php` | Modal checkout AJAX payment creation — nonces, cart, order errors | 27 |
+| `test-ajax-cancel-payment.php` | Modal checkout AJAX cancel — nonce, ownership, order status | 32 |
+| `test-tag-blocks-redirect.php` | Modal checkout tagging of the Blocks redirect URL | 29 |
+| `test-modal-domains.php` | Payment page domain list and `breeze_payment_page_domains` filter | 28 |
+| `test-enqueue-scripts.php` | Modal checkout script loading (Blocks vs legacy) | 43 |
+| `test-blocks-support.php` | `WC_Breeze_Blocks_Support` — availability, features, script data | 23 |
 
 Run any suite directly, or all of them:
 
@@ -417,7 +434,7 @@ Note: `amount` is in **cents** (e.g. $559.96 = 55996). The example shows a 20% d
 │   │   └── breeze-blocks.asset.php         # Block asset manifest
 │   └── css/breeze-blocks.css               # Checkout Block styles (checkout-only)
 ├── tests/
-│   └── test-gateway.php                    # Core unit suite (+ test-v201, test-line-items, test-crypto-tax, test-webhook-signature)
+│   └── test-gateway.php                    # Core unit suite (+ 29 more test-*.php suites, see Testing)
 ├── QA-REPORT.md                            # Security & QA audit report (16 findings)
 ├── languages/breeze-payment-gateway.pot    # Translation template
 ├── uninstall.php                           # Cleanup on uninstall
