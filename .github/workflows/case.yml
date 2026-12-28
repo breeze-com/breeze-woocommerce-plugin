@@ -163,6 +163,9 @@ jobs:
               author=$(jq -r '.user.login // ""' <<<"$PR")
               head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$PR")
               ref=$(jq -r '.head.ref // ""' <<<"$PR")
+              # 28 Dec 2026, PUBLIC REPOS ONLY, temporary: a pull request from a fork
+              # is not run at all until the trust-check rebuild lands (hub #181).
+              [ "$head_repo" != "$REPO" ] && echo "fork=true" >> "$GITHUB_OUTPUT"
               if [ "$author" != "breeze-case[bot]" ] && [ "$author" != "breeze-case-core[bot]" ]; then
                 why="the pull request was not opened by CASE"
               elif [ "$head_repo" != "$REPO" ]; then
@@ -210,9 +213,16 @@ jobs:
           NUM: ${{ github.event.issue.number || github.event.pull_request.number }}
           BODY: ${{ github.event.comment.body }}
           IS_ISSUE: ${{ github.event.issue && !github.event.issue.pull_request }}
+          FORK: ${{ steps.target.outputs.fork }}
         run: |
           set -uo pipefail
           echo "skip=false" >> "$GITHUB_OUTPUT"
+          if [ "${FORK:-}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            gh issue comment "$NUM" -R "${{ github.repository }}" --body "CASE is not running on pull requests from forks in this repository for now. A maintainer can push the branch to this repository and open the pull request from there, or make the change in a new request." >/dev/null 2>&1 || true
+            echo "::notice::pull request from a fork; CASE did not run"
+            exit 0
+          fi
           [ "$IS_ISSUE" = "true" ] && [ -n "${NUM:-}" ] || exit 0
           printf '%s' "${BODY:-}" | grep -qi '/case redo' && { echo "redo requested — running"; exit 0; }
           # `gh --jq` takes ONE expression string and no --arg (7 Oct 2026, caught by the
