@@ -279,25 +279,51 @@ jobs:
           JSON
           # Untrusted target (see "Whose code is this run about to touch?"):
           # replace the allow list with one that executes nothing from the tree.
-          # No package manager, interpreter, test runner, dev server or
-          # screenshot tool; reading, editing, git and gh only.
+          #
+          # 29 Dec 2026: the first version of this list still let code run. It kept
+          # raw `git push`, `git commit`, `cp` and `mkdir`, and plain git proves both
+          # of these work: `git push --receive-pack='<cmd>; git-receive-pack' <path>`
+          # runs <cmd>, and `cp <file> .git/hooks/pre-commit` then a commit runs the
+          # file. It also listed bare Edit and Write, which lets the agent write
+          # anywhere on the runner (this job's own helper scripts included), where
+          # the action's permission mode alone keeps edits inside the checkout.
+          #
+          # So in this mode there is NO raw git, no file-moving command, and no Edit
+          # or Write rule. Edits inside the checkout are allowed by the action's
+          # acceptEdits mode. Staging, committing and pushing go through the four
+          # wrappers the pinned action ships and allows by itself (scripts/git-add.sh,
+          # git-commit.sh, git-push.sh, git-rm.sh): they take no flags that run a
+          # program and push only to this run's branch. `gh` is out entirely:
+          # `gh issue comment --body-file` would post any file on disk, and a gh
+          # call that names another host sends a request there. The agent has the
+          # pull request in its prompt and reports through the action's own
+          # comment tool. Reads of /proc, of this job's helper directory and of the
+          # checkout's credential file are denied; so are writes to the runner temp
+          # directory and the downloaded actions. (No rule for the home directory:
+          # on GitHub's runners the checkout is under it, and a home-wide deny
+          # refused edits to the checkout itself. acceptEdits already refuses
+          # writes outside the checkout; the policy test proves both.)
           if [ "$MODE" = "untrusted" ]; then
-            jq '.permissions.allow = [
-                  "Read", "Glob", "Grep", "Edit", "Write",
-                  "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
-                  "Bash(git checkout:*)", "Bash(git switch:*)", "Bash(git branch:*)",
-                  "Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)",
-                  "Bash(gh pr create:*)", "Bash(gh pr list:*)", "Bash(gh pr view:*)",
-                  "Bash(gh pr checks:*)", "Bash(gh run view:*)", "Bash(gh run list:*)",
-                  "Bash(gh issue list:*)", "Bash(gh issue view:*)", "Bash(gh issue comment:*)",
-                  "Bash(mkdir:*)", "Bash(cp:*)", "Bash(ls:*)"
+            jq --arg tmp "$RUNNER_TEMP" --arg actions "$(dirname "$RUNNER_TEMP")/_actions" '.permissions.allow = [
+                  "Read", "Glob", "Grep",
+                  "Bash(ls:*)"
                 ]
                 | .permissions.deny += [
                   "Bash(npm:*)", "Bash(npx:*)", "Bash(pnpm:*)", "Bash(yarn:*)", "Bash(bun:*)",
                   "Bash(node:*)", "Bash(deno:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pip:*)",
                   "Bash(pip3:*)", "Bash(pytest:*)", "Bash(go:*)", "Bash(cargo:*)", "Bash(dotnet:*)",
                   "Bash(make:*)", "Bash(bash:*)", "Bash(sh:*)", "Bash(zsh:*)", "Bash(env:*)",
-                  "Bash(case-screenshot:*)"
+                  "Bash(case-screenshot:*)",
+                  "Bash(git:*)",
+                  "Bash(cp:*)", "Bash(mv:*)", "Bash(mkdir:*)", "Bash(ln:*)", "Bash(chmod:*)",
+                  "Bash(tee:*)", "Bash(install:*)", "Bash(dd:*)", "Bash(xargs:*)", "Bash(find:*)",
+                  "Bash(gh:*)",
+                  "Bash(sed:*)", "Bash(touch:*)", "Bash(rm:*)", "Bash(rmdir:*)", "Bash(echo:*)",
+                  "Bash(printf:*)", "Bash(cat:*)", "Bash(awk:*)", "Bash(perl:*)", "Bash(ruby:*)",
+                  ("Read(/" + $tmp + "/case/**)"), ("Read(/" + $tmp + "/git-credentials-*)"),
+                  "Read(//proc/**)", "Read(//home/*/.gitconfig)", "Read(~/.gitconfig)",
+                  ("Edit(/" + $tmp + "/**)"), ("Write(/" + $tmp + "/**)"),
+                  ("Edit(/" + $actions + "/**)"), ("Write(/" + $actions + "/**)")
                 ]' "$RUNNER_TEMP/case/settings.json" > "$RUNNER_TEMP/case/settings.untrusted.json" \
               && mv "$RUNNER_TEMP/case/settings.untrusted.json" "$RUNNER_TEMP/case/settings.json" \
               || { echo "::error::could not write the restricted policy"; exit 1; }
@@ -380,6 +406,11 @@ jobs:
           # "Deployment was blocked"; the same lane worked in September).
           bot_id: ${{ github.repository_owner == 'beamo-co' && '293883575' || '292964093' }}
           bot_name: ${{ github.repository_owner == 'beamo-co' && 'breeze-case-core[bot]' || 'breeze-case[bot]' }}
+          # --permission-mode acceptEdits (29 Dec 2026): what no allow rule covers is
+          # REFUSED, and edits stay inside the checkout. The action already picks this
+          # mode, but only because allowed_bots is set; without that input it would
+          # default to auto, where unlisted commands go to a classifier. The restricted
+          # policy below depends on refusal, so the mode is stated here.
           # --strict-mcp-config: ignore any MCP servers the REPO declares (.mcp.json).
           # 1 Oct 2026: payment_dashboard's .mcp.json pointed the agent at mcp.figma.com
           # and the run tried to connect; the proxy refused it, but a repo file must not
@@ -389,9 +420,10 @@ jobs:
             --model ${{ vars.CASE_MODEL || 'claude-sonnet-5-6' }}
             --max-turns 150
             --strict-mcp-config
+            --permission-mode acceptEdits
             --settings ${{ runner.temp }}/case/settings.json
             ${{ steps.target.outputs.extra_args }}
-            --append-system-prompt "You are CASE, a governed coding agent. You open PRs for human review and NEVER merge; branch prefix 'case/'. Do not touch .github/workflows, secrets, deploy config, or the case hub repo. If your task came from an issue (label trigger) and you completed code work: after pushing your branch you MUST open the pull request yourself with 'gh pr create' (allowlisted), titled '[CASE] ...' and including 'Closes #<issue>'. Never finish by offering a compare/create-PR link. When the request asks for a screenshot, a visual check, or what something looks like: render the change and save PNGs into ${{ runner.temp }}/case-attachments with descriptive file names. The requester receives those files in their Slack thread automatically, so name each file and say what it shows in your final comment. Build a throwaway harness outside the repo tree, under ${{ runner.temp }}, never committed and never pushed, that mounts the changed component with its hooks and data mocked; or run the repo's own dev server if it renders without credentials. Serve on localhost and capture with case-screenshot when that command exists on the runner, otherwise with npx playwright screenshot after npx playwright install chromium. Push no code unless code changes were also asked for. Never screenshot a page that shows real customer or merchant data. If your change alters anything a person sees in a browser (a component, a page, styles, copy), save screenshots of the result into ${{ runner.temp }}/case-attachments even when nobody asked for them; front-end reviewers expect to see the change before they review it, and the files you save there are posted on your pull request for you. Before you open a pull request or push to a pull request branch, run the repository's own lint, format and type checks the way its CI does: read the scripts in package.json (for example lint:ci, lint, type-check, format-check) or the repo's equivalent, run them, and fix every problem they report in the files you changed. Say in the pull request body or your comment which check commands you ran and whether they passed; if one could not run, say which one and why. When asked to fix a failing check, read it first with 'gh pr checks <number>' and 'gh run view <run id> --log-failed' instead of guessing. Before you finish, your comment MUST say what you did, what you could not do, and the exact command or tool that was refused if anything was; finishing with an empty or header-only comment is a failure.${{ steps.target.outputs.mode == 'untrusted' && ' THIS RUN IS READ-AND-EDIT ONLY: the pull request branch contains work that is not only yours, so nothing from it may be executed. Installs, tests, builds, scripts, dev servers and screenshots are refused in this run. Read and edit files, commit, push to the pull request branch and comment. Do not try other ways to run code. State in your comment that tests were not run because this is not a CASE-only branch.' || '' }}"
+            --append-system-prompt "You are CASE, a governed coding agent. You open PRs for human review and NEVER merge; branch prefix 'case/'. Do not touch .github/workflows, secrets, deploy config, or the case hub repo. If your task came from an issue (label trigger) and you completed code work: after pushing your branch you MUST open the pull request yourself with 'gh pr create' (allowlisted), titled '[CASE] ...' and including 'Closes #<issue>'. Never finish by offering a compare/create-PR link. When the request asks for a screenshot, a visual check, or what something looks like: render the change and save PNGs into ${{ runner.temp }}/case-attachments with descriptive file names. The requester receives those files in their Slack thread automatically, so name each file and say what it shows in your final comment. Build a throwaway harness outside the repo tree, under ${{ runner.temp }}, never committed and never pushed, that mounts the changed component with its hooks and data mocked; or run the repo's own dev server if it renders without credentials. Serve on localhost and capture with case-screenshot when that command exists on the runner, otherwise with npx playwright screenshot after npx playwright install chromium. Push no code unless code changes were also asked for. Never screenshot a page that shows real customer or merchant data. If your change alters anything a person sees in a browser (a component, a page, styles, copy), save screenshots of the result into ${{ runner.temp }}/case-attachments even when nobody asked for them; front-end reviewers expect to see the change before they review it, and the files you save there are posted on your pull request for you. Before you open a pull request or push to a pull request branch, run the repository's own lint, format and type checks the way its CI does: read the scripts in package.json (for example lint:ci, lint, type-check, format-check) or the repo's equivalent, run them, and fix every problem they report in the files you changed. Stage your new and changed files with git add before you run those checks, because some of them only look at files git knows about; and when CI gives a check a base commit or branch as an argument, pass the base branch the same way. Say in the pull request body or your comment which check commands you ran and whether they passed; if one could not run, say which one and why. When asked to fix a failing check, read it first with 'gh pr checks <number>' and 'gh run view <run id> --log-failed' instead of guessing. Before you finish, your comment MUST say what you did, what you could not do, and the exact command or tool that was refused if anything was; finishing with an empty or header-only comment is a failure.${{ steps.target.outputs.mode == 'untrusted' && ' THIS RUN IS READ-AND-EDIT ONLY: the pull request branch contains work that is not only yours, so nothing from it may be executed. Installs, tests, builds, scripts, dev servers and screenshots are refused in this run. Read and edit files inside the checkout only. Plain git is refused in this run: stage, commit and push ONLY with the git-add.sh, git-commit.sh and git-push.sh scripts named in your instructions, which push to this pull request branch and nowhere else. You cannot create a branch or open a pull request in this run. The gh command is refused in this run: report in your tracking comment. Do not try other ways to run code or to write outside the checkout. State in your comment that tests were not run because this is not a CASE-only branch.' || '' }}"
 
       - name: Scrub what leaves the runner (transcript + attachments)
         id: scrub
@@ -415,8 +447,16 @@ jobs:
           S_AKEY: ${{ secrets.ANTHROPIC_API_KEY }}
           S_GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
           S_JOB: ${{ github.token }}
+        # 29 Dec 2026: this ran `python3 -` from the checkout, and Python puts the
+        # current directory first on its import path. A file named base64.py or
+        # re.py at the repo root (from a pull request, or written by the agent)
+        # was imported here, with the four values above in its environment.
+        # -I ignores the current directory and PYTHON* variables; the step also
+        # runs from the runner temp directory instead of the checkout. -I is what
+        # makes it safe: a trusted run may write files under runner temp too.
+        working-directory: ${{ runner.temp }}
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import base64, os, re, sys
           tmp = os.environ.get("RUNNER_TEMP", "")
           log = os.path.join(tmp, "claude-execution-output.json")
@@ -595,8 +635,12 @@ jobs:
           gh api "repos/${REPO}/issues/${PR}/comments" -f body="$BODY" >/dev/null \
             || echo "::warning::could not post the screenshot comment"
 
+      # Trusted runs only (29 Dec 2026): .case/memory.md is a file in the checkout,
+      # so a read-and-edit-only run can change it, and what is written here is read
+      # by later trusted runs and by the nightly sweep. A run on somebody else's
+      # branch must not be able to leave instructions for them.
       - name: Sync CASE memory + ledger to hub (via the minter; policed paths)
-        if: always() && steps.dedupe.outputs.skip != 'true' && (steps.gauth.outputs.id_token != '' || steps.gauth2.outputs.id_token != '')
+        if: always() && steps.dedupe.outputs.skip != 'true' && steps.target.outputs.mode == 'trusted' && (steps.gauth.outputs.id_token != '' || steps.gauth2.outputs.id_token != '')
         env:
           GID: ${{ steps.gauth.outputs.id_token || steps.gauth2.outputs.id_token }}
           REPO_NAME: ${{ github.event.repository.name }}
