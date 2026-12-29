@@ -12,7 +12,7 @@ Accept payments through Breeze payment gateway for WooCommerce.
 
 == Description ==
 
-Breeze Payment Gateway adds a secure Breeze checkout option to WooCommerce. It creates Breeze customers and products for each order, redirects customers to a Breeze payment page, and updates orders via webhooks.
+Breeze Payment Gateway adds a secure Breeze checkout option to WooCommerce. It sends each order's line items to Breeze, redirects customers to a Breeze payment page, and updates orders via webhooks.
 
 **Don't have a Breeze merchant account yet?** [Contact our sales team](https://breeze.com/sales) to get started.
 
@@ -20,10 +20,11 @@ Features:
 
 * Full Breeze API integration
 * Automatic customer creation in Breeze
-* Dynamic product creation for orders
+* Inline line items (no product pre-registration needed)
 * Secure payment page redirects
 * Optional modal/lightbox checkout — embed the Breeze payment page on your checkout page (supports legacy and WooCommerce Blocks checkout)
 * Webhook support for payment notifications
+* Partial and full refunds from WooCommerce
 * Test mode and live mode support
 * HPOS (High-Performance Order Storage) compatible
 * Internationalization ready
@@ -44,13 +45,14 @@ Navigate to WooCommerce > Settings > Payments > Breeze Payment Gateway.
 
 = General Settings =
 * Enable/Disable: Enable or disable the payment gateway
-* Title: The title customers see during checkout (default: "Breeze Payment")
+* Title: The title customers see during checkout (default: "Breeze")
 * Description: Payment method description shown at checkout
 
 = API Credentials =
 * Test Mode: Enable to use test API credentials
 * Test API Key: Your Breeze test environment API key
 * Live API Key: Your Breeze production API key
+* Webhook Secret: Required to verify webhooks. All webhooks are rejected while it is empty
 
 = Debug Options =
 * Debug Log: Enable logging for troubleshooting (logs saved to WooCommerce logs)
@@ -65,36 +67,36 @@ Navigate to WooCommerce > Settings > Payments > Breeze Payment Gateway.
 
 = Payment Flow =
 1. Customer adds items to cart and proceeds to checkout
-2. Plugin creates or retrieves the customer in Breeze
-3. Plugin creates products in Breeze for each order item
-4. Plugin generates a Breeze payment page with order details
-5. Customer is redirected to Breeze payment page
-6. Customer completes payment on Breeze
-7. Customer is redirected back to your store
-8. Order is marked as complete
+2. Plugin looks up the customer in Breeze by email (new customers are sent with the payment page request)
+3. Plugin generates a Breeze payment page with the order's line items
+4. Customer is redirected to Breeze payment page
+5. Customer completes payment on Breeze
+6. Customer is redirected back to your store and the order is set to On Hold
+7. The Breeze webhook confirms payment and WooCommerce marks the order as paid
 
 = Webhooks =
 Configure your Breeze account to send webhooks to:
 `https://yoursite.com/?wc-api=breeze_payment_gateway`
 
 Supported events:
-* payment.succeeded
-* payment.failed
+* PAYMENT_SUCCEEDED (or payment.succeeded)
+* PAYMENT_EXPIRED (or payment.failed)
+* SUBSCRIPTION_STATUS_UPDATED
+* INVOICE_STATUS_UPDATED
 
 = Return URLs =
-* Success: `https://yoursite.com/?wc-api=breeze_return&order_id={id}&status=success`
-* Failed: `https://yoursite.com/?wc-api=breeze_return&order_id={id}&status=failed`
+* Success: `https://yoursite.com/?wc-api=breeze_return&order_id={id}&status=success&token={token}`
+* Failed: `https://yoursite.com/?wc-api=breeze_return&order_id={id}&status=failed&token={token}`
 
 == Order Processing ==
 
-For each order, the plugin creates:
+For each one-time payment, the plugin creates a Breeze payment page containing:
 
-1. Customer (if not already existing)
-2. Products (one per order item, plus shipping and taxes if applicable)
-3. Payment Page
+1. Line items for the order's products, plus shipping if applicable
+2. The customer's Breeze ID, or their details if they are new to Breeze
+3. WooCommerce tax, only when "Merchant-Calculated Tax" is enabled
 
-Order metadata stored:
-* _breeze_customer_id
+Order metadata stored includes:
 * _breeze_payment_page_id
 
 == Security ==
@@ -120,7 +122,7 @@ The plugin supports all currencies supported by Breeze. The currency is taken fr
 
 == Refunds ==
 
-Refunds must be processed manually through your Breeze dashboard. If you attempt a WooCommerce refund, the plugin will instruct you to process it in Breeze.
+Partial and full refunds of one-time payments can be issued from the WooCommerce order screen using "Refund via Breeze". Crypto payments cannot be refunded this way; process those from your Breeze dashboard. Refund subscription payments from the Breeze dashboard as well.
 
 == Testing ==
 
@@ -143,7 +145,7 @@ Yes. The plugin registers a WooCommerce Blocks payment method.
 Enable Debug Log, then go to WooCommerce > Status > Logs.
 
 = Can I refund from WooCommerce? =
-Refunds must be processed in your Breeze dashboard.
+Yes, for one-time payments made by card, Apple Pay or Google Pay. Crypto and subscription payments must be refunded from your Breeze dashboard.
 
 == Screenshots ==
 

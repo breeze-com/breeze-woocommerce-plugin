@@ -86,7 +86,7 @@ Breeze webhook fires (PAYMENT_SUCCEEDED) → Order set to "Processing" ✅
 
 - **Return URL does NOT mark orders as paid.** Sets to "On Hold" only. Prevents fake payment confirmations via URL manipulation.
 - **Webhook is the authoritative confirmation.** Only `PAYMENT_SUCCEEDED` via verified HMAC webhook triggers `payment_complete()`.
-- **Breeze handles tax.** WooCommerce tax is NOT sent as a line item — Breeze is the Merchant of Record and calculates/collects tax itself.
+- **Breeze handles tax by default.** WooCommerce tax is never sent as a line item — Breeze is the Merchant of Record and calculates/collects tax itself. With the optional "Merchant-Calculated Tax" setting, the WooCommerce tax total is sent as `taxDetails` instead.
 - **Discounts baked into unit prices.** Uses `$item->get_total() / qty` (post-coupon), not catalog `get_price()`.
 - **Cross-order webhook protection.** Webhook `pageId` is verified against the stored `_breeze_payment_page_id` meta.
 - **Failure webhooks can't override paid orders.** `is_paid()` guard prevents `PAYMENT_EXPIRED` from flipping a completed order to failed.
@@ -162,7 +162,6 @@ Both **partial** and **full** refunds are supported. Amounts are converted to ce
 
 | Meta Key | Value | Lifecycle |
 |----------|-------|-----------|
-| `_breeze_customer_id` | Breeze customer ID | Persists |
 | `_breeze_payment_page_id` | Breeze payment page ID (used for refunds + webhook verification) | Persists |
 | `_breeze_return_token` | One-time return URL token | Deleted after first use |
 
