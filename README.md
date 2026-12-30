@@ -23,7 +23,7 @@
 - ✅ Multisite compatible
 - ✅ PHP 8.2+ compatible (no dynamic property deprecations)
 - ✅ PII-safe debug logging
-- ✅ 1,319 unit-test assertions across 30 suites + E2E test suite
+- ✅ 1,319 unit-test assertions across 30 suites + manual E2E checklist
 
 ## Installation
 
@@ -156,7 +156,7 @@ Both **partial** and **full** refunds are supported. Amounts are converted to ce
 | **PII-safe logging** | Debug logs redact `billingEmail`, customer data; only log event type + order ref for webhooks |
 | **Input sanitization** | `absint()` on order IDs, `sanitize_text_field()` on all user inputs, `rawurlencode()` on emails |
 | **Empty secret rejection** | All webhooks rejected if `webhook_secret` not configured (no silent pass-through) |
-| **HTTPS enforced** | API calls to `https://api.breeze.cash` only |
+| **API endpoint** | `https://api.breeze.cash` by default; can be overridden with the `BREEZE_API_BASE_URL` constant or `breeze_api_base_url` filter |
 
 ### Order Metadata
 
@@ -321,27 +321,21 @@ _Historical per-test breakdown of the core suite; see the suite summary above fo
 
 ### E2E Tests (Docker)
 
-Spin up a full WooCommerce shop and test the plugin end-to-end:
+There is no automated E2E suite. To test by hand, spin up a full WooCommerce shop:
 
 ```bash
 cd /path/to/plugin
-docker compose up -d
-
-# Install WP + WooCommerce + plugin
-docker exec <container> wp core install --allow-root \
-  --url="http://localhost:8888" --title="Test Shop" \
-  --admin_user=admin --admin_password=admin123 \
-  --admin_email=admin@test.com
-
-docker exec <container> wp plugin install woocommerce --activate --allow-root
-docker exec <container> wp plugin activate breeze-payment-gateway --allow-root
+cp .env.example .env   # then review the values
+make setup
 ```
 
-#### E2E Test Coverage
+`make setup` starts the containers, installs WordPress and WooCommerce, activates the plugin in test mode and adds sample products. The shop is served at the `SITE_URL` set in `.env`. Set `BREEZE_TEST_API_KEY` in `.env` before running it, and enter a webhook secret in the gateway settings before testing webhooks.
+
+#### Manual E2E Checklist
 
 **Store & Plugin:**
 - Homepage loads (200)
-- Product pages load (all 3 products)
+- Sample product pages load
 - WP Admin accessible, Breeze gateway visible in payments settings
 - Gateway settings saved correctly (test mode, API key)
 - Shop page shows products
@@ -349,7 +343,7 @@ docker exec <container> wp plugin activate breeze-payment-gateway --allow-root
 **Checkout Flow (via WooCommerce REST API):**
 - Create order with single item → status pending, line items correct
 - Create order with multiple items (different products + quantities) → all items present
-- Create order with coupon BREEZE20 → discount applied, prices reflect 20% off
+- Create a `BREEZE20` coupon (20% off), then create an order with it → discount applied, prices reflect 20% off
 - Breeze listed in available payment gateways
 
 **Webhook Handling (POST to `/?wc-api=breeze_payment_gateway`):**
@@ -459,7 +453,7 @@ define( 'BREEZE_API_BASE_URL', 'https://api.qa.breeze.cash' );
 |---------|-------------|
 | `make setup` | Download containers, install WP + WooCommerce + sample data |
 | `make uninstall` | Delete and clean up containers |
-| `make up` | Start containers in background |
+| `make up` | Start containers in the foreground |
 | `make down` | Stop containers (keeps data) |
 | `make logs` | Follow container logs |
 | `make shell` | Shell into WordPress container |

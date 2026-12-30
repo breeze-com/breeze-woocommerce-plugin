@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This document explains how to repor
 
 ## Reporting Bugs
 
-1. **Search first** — check [existing issues](https://github.com/breeze/breeze-woocommerce-plugin/issues) to avoid duplicates.
+1. **Search first** — check [existing issues](https://github.com/breeze-com/breeze-woocommerce-plugin/issues) to avoid duplicates.
 2. **Open a new issue** and include:
    - WordPress version, WooCommerce version, PHP version
    - Plugin version
@@ -25,7 +25,11 @@ Thank you for your interest in contributing! This document explains how to repor
    git checkout -b fix/your-description
    ```
 2. **Keep changes focused** — one logical change per PR.
-3. **Test locally** using the Docker dev environment (see README.md → Development).
+3. **Run the tests** — they are standalone PHP scripts and need no WordPress install:
+   ```bash
+   for f in tests/test-*.php; do php "$f" || echo "FAILED: $f"; done
+   ```
+   For manual testing, use the Docker dev environment (see [README.md](README.md#e2e-tests-docker)).
 4. **Follow coding standards** (see below).
 5. **Open the PR** against `main` with a clear title and description of what changed and why.
 
