@@ -1,7 +1,7 @@
 # Breeze Payment Gateway for WooCommerce
 [![WooCommerce](https://img.shields.io/badge/WooCommerce-6.0%2B-purple.svg)](https://woocommerce.com/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-blue.svg)](https://php.net/)
-[![Tests](https://img.shields.io/badge/tests-1319%20passing-brightgreen.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-1345%20passing-brightgreen.svg)](#testing)
 [![Version](https://img.shields.io/badge/version-2.2.0-green.svg)](https://github.com/breeze-com/breeze-woocommerce-plugin)
 
 ![Breeze Payment Gateway](.github/images/banner_v2.png)
@@ -23,7 +23,7 @@
 - ✅ Multisite compatible
 - ✅ PHP 8.2+ compatible (no dynamic property deprecations)
 - ✅ PII-safe debug logging
-- ✅ 1,319 unit-test assertions across 30 suites + manual E2E checklist
+- ✅ 1,345 unit-test assertions across 31 suites + manual E2E checklist
 
 ## Installation
 
@@ -169,7 +169,7 @@ Both **partial** and **full** refunds are supported. Amounts are converted to ce
 
 ## Testing
 
-### Unit Tests — 1,319 assertions across 30 suites
+### Unit Tests — 1,345 assertions across 31 suites
 
 Suites run standalone with lightweight stubs (no WordPress/WooCommerce runtime) and exit non-zero on failure. Most load the real plugin classes from `includes/`; `test-gateway.php` and `test-v201.php` test mocks and copies of the logic instead. They run on every PR and push to `main` via `.github/workflows/tests.yml`.
 
@@ -205,6 +205,7 @@ Suites run standalone with lightweight stubs (no WordPress/WooCommerce runtime) 
 | `test-modal-domains.php` | Payment page domain list and `breeze_payment_page_domains` filter | 28 |
 | `test-enqueue-scripts.php` | Modal checkout script loading (Blocks vs legacy) | 43 |
 | `test-blocks-support.php` | `WC_Breeze_Blocks_Support` — availability, features, script data | 23 |
+| `test-plugin-bootstrap.php` | Entry file: WooCommerce-active gate, gateway and Blocks registration, modal bootstrap, product fields | 26 |
 
 Run any suite directly, or all of them:
 
@@ -427,7 +428,7 @@ Note: `amount` is in **cents** (e.g. $559.96 = 55996). The example shows a 20% d
 │   │   └── breeze-blocks.asset.php         # Block asset manifest
 │   └── css/breeze-blocks.css               # Checkout Block styles (checkout-only)
 ├── tests/
-│   └── test-gateway.php                    # Core unit suite (+ 29 more test-*.php suites, see Testing)
+│   └── test-gateway.php                    # Core unit suite (+ 30 more test-*.php suites, see Testing)
 ├── QA-REPORT.md                            # Security & QA audit report (16 findings)
 ├── languages/breeze-payment-gateway.pot    # Translation template
 ├── uninstall.php                           # Cleanup on uninstall
