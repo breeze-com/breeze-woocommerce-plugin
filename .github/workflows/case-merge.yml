@@ -40,12 +40,16 @@ env:
   # Rollout step 5 flips this: autonomous (no-requester) C1 PRs auto-merge.
   # Until then they are classified + labeled but left for humans.
   AUTONOMOUS_C1_MERGE: "true"
-  # 13 Oct 2026 (Marty): on every covered repo, a PR somebody asked for merges
-  # on its own once checks pass, whatever its tier; the tier stays as the audit
-  # record and `case-hold` (the Slack "escalate") keeps one for a human. The
-  # payment/CDE repos carry no merge lane and keep one human approval. Rolling
-  # back to requester-confirm / human-review is this list back to "c1".
-  AUTO_MERGE_TIERS: "c1,c2,c3"
+  # Which tiers merge on their own once checks pass, when somebody asked for
+  # the change. 13 Oct 2026 (Marty): every tier did. 1 Jan 2027 (Marty, after
+  # CASE merged a consequential settlement-window change on the playground
+  # before its reviewer saw it, 29 Dec): small and routine changes still merge
+  # on their own; a consequential one (C3) waits for an engineer with write
+  # access on EVERY repo, and CASE names the engineer it asked. `case-hold`
+  # (the Slack "escalate") still keeps any change for a human. The bot reads
+  # this line from each repo's copy to know what to promise: keep it a single
+  # quoted list. The payment/CDE repos carry no merge lane at all.
+  AUTO_MERGE_TIERS: "c1,c2"
 
 jobs:
   # WHO PUSHED THIS BRANCH? (23 Nov 2026, Claude Security finding ShdivB.)
@@ -310,7 +314,7 @@ jobs:
              && [ "${HEAD_REF:-}" = "case/scaffold" ] \
              && [ "$(cat /tmp/base_empty)" = "1" ] \
              && ! grep -qE '^\.github/' /tmp/files.txt \
-             && ! grep -qE '(^|/)automation/' /tmp/files.txt; then
+             && ! grep -qiE '(^|/)automation/' /tmp/files.txt; then
             echo "tier=c2" >> "$GITHUB_OUTPUT"
             {
               echo "rationale<<EOF"
@@ -410,8 +414,12 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/labels" \
             --input <(jq -n --arg t "case-${TIER}" '{labels:[$t]}') >/dev/null
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/comments" \
-            --input <(jq -n --arg t "$TIER" --arg r "$RAT" \
-              '{body:("**CASE merge tier: " + ($t|ascii_upcase) + "** — " + $r + "\n\nPolicy (13 Oct 2026): a requested change merges on its own once checks pass, at every tier; the tier is the audit record. Say `escalate` in the Slack thread, or add the `case-hold` label here, to keep it for a human reviewer.")}') >/dev/null
+            --input <(jq -n --arg t "$TIER" --arg r "$RAT" --arg a "${AUTO_MERGE_TIERS:-}" \
+              '{body:("**CASE merge tier: " + ($t|ascii_upcase) + "** — " + $r + "\n\n"
+                + (if (($a | gsub(" ";"") | split(",") | index($t)) != null)
+                   then "A change somebody asked for merges on its own at this tier once checks pass. Say `escalate` in the Slack thread, or add the `case-hold` label here, to keep it for a human reviewer."
+                   else "A change at this tier does not merge on its own in this repo: an engineer with write access reviews and merges it. CASE tells the requester in the Slack thread which engineer it asked."
+                   end))}') >/dev/null
 
       - name: Parse Slack routing from the originating issue
         id: routing
@@ -445,7 +453,7 @@ jobs:
           # Fallback (5 Sep 2026): a create-lane scaffold PR has no originating
           # issue; the create workflow writes the same marker into the PR body.
           # 23 Nov 2026 (Claude Security finding 1qtkCw): routing is what makes a
-          # PR "requested", and a requested PR merges at every tier. The PR body
+          # PR "requested", and a requested PR can merge on its own. The PR body
           # is written by the agent from the requester's own words, so a marker
           # there proves nothing by itself: anyone whose issue the agent worked
           # on could ask for one. It is honoured only on a create-lane scaffold,
@@ -526,7 +534,9 @@ jobs:
           # the rationale lives in the PR comment for engineers.
           T="${PR_TITLE#\[CASE\] }"
           AUTO="false"
-          case ",${AUTO_MERGE_TIERS}," in *",${TIER},"*) AUTO="true" ;; esac
+          # Spaces in the list are tolerated everywhere it is read (the tier
+          # comment, the bot, the contains() gates), so they are here too.
+          case ",$(printf '%s' "${AUTO_MERGE_TIERS}" | tr -d ' ')," in *",${TIER},"*) AUTO="true" ;; esac
           queue_preview() {
             PF="preview/queue/$(echo "$GITHUB_REPOSITORY" | tr '/' '-')-pr${PR_NUM}-${GITHUB_RUN_ID}.json"
             PB64=$(jq -n --arg r "$GITHUB_REPOSITORY" --arg p "$PR_NUM" --arg c "$CH" --arg t "$TH" --arg q "$RQ" --arg x "$TIER" --arg s "$T" --arg a "$AUTO" '{repo:$r,pr:$p,channel:$c,thread:$t,requester:$q,tier:$x,title:$s,auto:$a}' | base64 -w0)
